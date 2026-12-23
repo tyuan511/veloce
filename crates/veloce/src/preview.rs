@@ -735,20 +735,19 @@ pub fn render_preview(
         PreviewContent::Error { message } => error_state(message),
     };
 
+    let _ = width;
     div()
         .flex()
         .flex_col()
-        .w(px(width))
-        .flex_shrink_0()
-        .h_full()
-        .bg(theme::bg())
+        .size_full()
         .child(header)
         .child(body)
         .into_any_element()
 }
 
-/// The inspector's header: a large icon with the name and "kind · size", then a
-/// quiet grid of dates and permissions, like Finder's preview pane.
+/// The inspector's header: a large icon in a rounded glass tile with the name
+/// and "kind · size", a native glass split Open button, and a quiet inset card
+/// of dates and permissions.
 fn render_header(entry: Option<&FileEntry>, cx: &mut Context<PreviewView>) -> AnyElement {
     let Some(entry) = entry else {
         return div().into_any_element();
@@ -767,28 +766,40 @@ fn render_header(entry: Option<&FileEntry>, cx: &mut Context<PreviewView>) -> An
     div()
         .flex()
         .flex_col()
-        .gap_3()
+        .gap(px(12.0))
         .flex_shrink_0()
-        .p_4()
+        .p(px(14.0))
         .border_b_1()
-        .border_color(theme::border_soft())
+        .border_color(theme::hairline())
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_3()
-                .child(crate::pane::entry_icon(entry, 32.0))
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .size(px(40.0))
+                        .rounded(px(10.0))
+                        .bg(theme::glass_capsule_bg())
+                        .border_1()
+                        .border_color(theme::glass_rim())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(crate::pane::entry_icon(entry, 28.0)),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap_0p5()
+                        .gap(px(2.0))
                         .child(
                             div()
-                                .text_sm()
+                                .text_size(px(13.0))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme::text())
                                 .line_clamp(2)
@@ -796,7 +807,7 @@ fn render_header(entry: Option<&FileEntry>, cx: &mut Context<PreviewView>) -> An
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(11.5))
                                 .text_color(theme::text_faint())
                                 .truncate()
                                 .child(subtitle),
@@ -807,16 +818,22 @@ fn render_header(entry: Option<&FileEntry>, cx: &mut Context<PreviewView>) -> An
         .when(!facts.is_empty(), |this| {
             this.child(
                 div()
+                    .rounded(px(10.0))
+                    .bg(theme::glass_capsule_bg())
+                    .border_1()
+                    .border_color(theme::glass_rim())
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .children(facts.into_iter().map(|(label, value)| {
+                    .children(facts.into_iter().enumerate().map(|(idx, (label, value))| {
                         div()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .when(idx > 0, |d| d.border_t_1().border_color(theme::hairline()))
                             .flex()
                             .flex_row()
                             .justify_between()
                             .gap_3()
-                            .text_xs()
+                            .text_size(px(11.5))
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -836,44 +853,48 @@ fn render_header(entry: Option<&FileEntry>, cx: &mut Context<PreviewView>) -> An
         .into_any_element()
 }
 
-/// A split button: the label opens with the default application, the arrow lists
-/// every application that can open the file (the same list as "Open With").
+/// A native macOS glass split capsule: the label opens with the default app,
+/// the chevron lists every application that can open the file.
 fn open_button(cx: &mut Context<PreviewView>) -> AnyElement {
     div()
         .flex()
         .flex_row()
         .items_center()
         .flex_shrink_0()
-        .h(px(24.))
-        .rounded_md()
-        .bg(theme::bg_hover())
-        .text_xs()
+        .h(px(28.))
+        .px(px(2.0))
+        .gap(px(1.5))
+        .rounded_full()
+        .bg(theme::glass_capsule_bg())
+        .border_1()
+        .border_color(theme::glass_rim())
+        .text_size(px(11.5))
+        .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(theme::text())
         .child(
             div()
                 .id("inspector-open")
-                .h_full()
-                .px_2()
+                .h(px(22.0))
+                .px(px(9.0))
+                .rounded_full()
                 .flex()
                 .items_center()
-                .rounded_l_md()
                 .cursor_pointer()
-                .hover(|this| this.bg(theme::border()))
+                .hover(|this| this.bg(theme::glass_hover_pill()))
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(PreviewEvent::Open)))
                 .child(tr("Open")),
         )
-        .child(div().w(px(1.)).h(px(12.)).bg(theme::border()))
+        .child(div().w(px(1.)).h(px(12.)).bg(theme::hairline_strong()))
         .child(
             div()
                 .id("inspector-open-with")
-                .h_full()
-                .w(px(20.))
+                .size(px(22.))
+                .rounded_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded_r_md()
                 .cursor_pointer()
-                .hover(|this| this.bg(theme::border()))
+                .hover(|this| this.bg(theme::glass_hover_pill()))
                 .on_click(cx.listener(|_, event: &gpui::ClickEvent, _, cx| {
                     cx.emit(PreviewEvent::OpenWith(event.position()));
                 }))
@@ -912,23 +933,35 @@ fn empty_state() -> AnyElement {
         .flex_col()
         .items_center()
         .justify_center()
-        .gap_2()
+        .gap(px(10.0))
         .p_5()
         .child(
-            svg()
-                .path(icons::EYE)
-                .w(px(22.))
-                .h(px(22.))
-                .text_color(theme::text_faint()),
+            div()
+                .size(px(44.0))
+                .rounded(px(12.0))
+                .bg(theme::glass_capsule_bg())
+                .border_1()
+                .border_color(theme::glass_rim())
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    svg()
+                        .path(icons::EYE)
+                        .w(px(20.))
+                        .h(px(20.))
+                        .text_color(theme::text_faint()),
+                ),
         )
         .child(
             div()
-                .text_xs()
-                .text_color(theme::text_faint())
+                .text_size(px(12.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme::text_muted())
                 .child(tr("Select a file and press Space")),
         )
         .child(
-            div().flex().flex_col().gap_1().mt_3().children(
+            div().flex().flex_col().gap(px(6.0)).mt(px(8.0)).children(
                 crate::actions::SHORTCUTS
                     .iter()
                     .take(6)
@@ -943,20 +976,11 @@ fn shortcut_row(key: &str, label: &str) -> AnyElement {
         .flex()
         .flex_row()
         .items_center()
-        .gap_2()
+        .gap(px(8.0))
+        .child(crate::ui_kit::key_badge(key.to_string()))
         .child(
             div()
-                .px_1()
-                .rounded_sm()
-                .bg(theme::bg_raised())
-                .text_xs()
-                .text_color(theme::text_muted())
-                .font_family(theme::MONO_FAMILY)
-                .child(key.to_string()),
-        )
-        .child(
-            div()
-                .text_xs()
+                .text_size(px(11.5))
                 .text_color(theme::text_faint())
                 .child(label.to_string()),
         )

@@ -122,59 +122,71 @@ fn render_panel(panel: &mut TaskPanel, cx: &mut Context<TaskPanel>) -> AnyElemen
     let active = panel.active_count();
     let entity = cx.entity();
 
-    let header =
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .h(px(28.0))
-            .flex_shrink_0()
-            .px_2()
-            .bg(theme::bg())
-            .border_b_1()
-            .border_color(theme::border_soft())
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(svg().path(icons::TASKS).w(px(12.)).h(px(12.)).text_color(
-                        if active > 0 {
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .h(px(34.0))
+        .flex_shrink_0()
+        .px(px(12.0))
+        .border_b_1()
+        .border_color(theme::hairline())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    svg()
+                        .path(icons::TASKS)
+                        .w(px(13.5))
+                        .h(px(13.5))
+                        .text_color(if active > 0 {
                             theme::accent()
                         } else {
-                            theme::text_faint()
-                        },
-                    ))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .child(if active > 0 {
-                                trf("Tasks · {} running", &[&active.to_string()])
-                            } else {
-                                tr("Tasks").to_string()
-                            }),
-                    ),
-            )
-            .child({
-                let entity = entity.clone();
-                div()
-                    .id("tasks-clear")
-                    .px_2()
-                    .h(px(18.))
-                    .flex()
-                    .items_center()
-                    .rounded_sm()
-                    .text_xs()
-                    .text_color(theme::text_faint())
-                    .hover(|this| this.bg(theme::bg_hover()).text_color(theme::text()))
-                    .on_click(move |_, _, cx| {
-                        entity.update(cx, |panel, cx| panel.clear_finished(cx));
-                    })
-                    .child(tr("Clear finished"))
-            });
+                            theme::text_muted()
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                        .child(if active > 0 {
+                            trf("Tasks · {} running", &[&active.to_string()])
+                        } else {
+                            tr("Tasks").to_string()
+                        }),
+                ),
+        )
+        .child({
+            let entity = entity.clone();
+            div()
+                .id("tasks-clear")
+                .px(px(9.0))
+                .h(px(22.0))
+                .flex()
+                .items_center()
+                .rounded_full()
+                .bg(theme::glass_capsule_bg())
+                .border_1()
+                .border_color(theme::glass_rim())
+                .text_size(px(11.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme::text_muted())
+                .cursor_pointer()
+                .hover(|this| {
+                    this.bg(theme::glass_hover_pill())
+                        .border_color(theme::glass_rim_strong())
+                        .text_color(theme::text())
+                })
+                .on_click(move |_, _, cx| {
+                    entity.update(cx, |panel, cx| panel.clear_finished(cx));
+                })
+                .child(tr("Clear finished"))
+        });
 
     let body: AnyElement = if panel.snapshots.is_empty() {
         div()
@@ -185,7 +197,7 @@ fn render_panel(panel: &mut TaskPanel, cx: &mut Context<TaskPanel>) -> AnyElemen
             .justify_center()
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(12.0))
                     .text_color(theme::text_faint())
                     .child(tr("No transfers yet")),
             )
@@ -208,10 +220,7 @@ fn render_panel(panel: &mut TaskPanel, cx: &mut Context<TaskPanel>) -> AnyElemen
         .flex_col()
         .w_full()
         .flex_shrink_0()
-        .h(px(200.0))
-        .bg(theme::bg_pane())
-        .border_t_1()
-        .border_color(theme::border())
+        .h(px(188.0))
         .child(header)
         .child(body)
         .into_any_element()
@@ -257,20 +266,19 @@ fn render_task(task: &TaskSnapshot, entity: gpui::Entity<TaskPanel>) -> AnyEleme
             .flex()
             .items_center()
             .justify_center()
-            .w(px(16.))
-            .h(px(16.))
-            .rounded_sm()
-            .text_color(theme::text_faint())
-            .hover(|this| this.bg(theme::bg_hover()).text_color(theme::red()))
+            .size(px(20.))
+            .rounded_full()
+            .cursor_pointer()
+            .hover(|this| this.bg(theme::red_soft()))
             .on_click(move |_, _, cx| {
                 entity.update(cx, |panel, cx| panel.cancel(task_id, cx));
             })
             .child(
                 svg()
                     .path(icons::CLOSE)
-                    .w(px(8.))
-                    .h(px(8.))
-                    .text_color(theme::text_faint()),
+                    .w(px(10.))
+                    .h(px(10.))
+                    .text_color(theme::text_muted()),
             )
     });
 
@@ -279,20 +287,21 @@ fn render_task(task: &TaskSnapshot, entity: gpui::Entity<TaskPanel>) -> AnyEleme
     div()
         .flex()
         .flex_col()
-        .gap_1()
-        .px_2()
-        .py_1()
+        .gap(px(5.0))
+        .px(px(12.0))
+        .py(px(8.0))
         .border_b_1()
-        .border_color(theme::border_soft())
+        .border_color(theme::hairline())
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2()
+                .gap(px(8.0))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(12.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text())
                         .truncate()
                         .min_w_0()
@@ -306,17 +315,19 @@ fn render_task(task: &TaskSnapshot, entity: gpui::Entity<TaskPanel>) -> AnyEleme
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2()
+                .gap(px(10.0))
                 .child(
-                    // Progress bar: two stacked divs, no canvas needed.
                     div()
                         .flex_1()
-                        .h(px(3.))
+                        .h(px(4.5))
                         .rounded_full()
-                        .bg(theme::bg_raised())
+                        .bg(theme::surface_2())
+                        .overflow_hidden()
                         .child(div().h_full().w(gpui::relative(ratio)).rounded_full().bg(
                             if task.state == TaskState::Done {
                                 theme::green()
+                            } else if matches!(task.state, TaskState::Failed(_)) {
+                                theme::red()
                             } else {
                                 theme::accent()
                             },
@@ -324,7 +335,7 @@ fn render_task(task: &TaskSnapshot, entity: gpui::Entity<TaskPanel>) -> AnyEleme
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(11.0))
                         .flex_shrink_0()
                         .text_color(state_color)
                         .child(detail),

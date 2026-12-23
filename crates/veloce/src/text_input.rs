@@ -13,7 +13,7 @@ use gpui::{
     InspectorElementId, IntoElement, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, ShapedLine, SharedString,
     Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*,
-    px, relative, rgba, size,
+    px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -610,7 +610,7 @@ impl Element for FieldElement {
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x4c8dff40),
+                    crate::theme::with_alpha(crate::theme::accent(), 0.28),
                 )),
                 None,
             )

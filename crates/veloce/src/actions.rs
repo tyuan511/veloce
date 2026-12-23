@@ -70,6 +70,7 @@ actions!(
         // misc
         Quit,
         OpenSettings,
+        CheckForUpdates,
         CloseOverlay,
         Refresh,
         CycleSort,

@@ -1,18 +1,32 @@
 //! Changing settings at run time: update the global value, push the parts other
-//! code caches (theme, row height, folder defaults), save, and repaint.
+//! code caches (theme, vibrancy, row height, folder defaults), save, and repaint.
 //!
 //! Every window edits through [`commit`], so the main window and the Settings
 //! window can never disagree about what is set.
 
 use gpui::App;
 
-use crate::{i18n::tr, persist::Persist, settings::AppSettings, theme};
+use crate::{i18n::tr, persist::Persist, platform, settings::AppSettings, theme};
 
 /// Make the visual parts of `settings` take effect.
 fn apply_visuals(settings: &AppSettings) {
     crate::i18n::set_lang(settings.language.resolve(crate::i18n::system_lang()));
     theme::set_preference(settings.theme);
+    theme::set_vibrancy(settings.vibrancy);
+    theme::set_window_opacity(settings.window_opacity);
     theme::set_row_height(settings.density.row_height());
+}
+
+/// Sync native macOS window vibrancy & appearance across every open window.
+pub fn sync_all_window_surfaces(cx: &mut App, settings: &AppSettings) {
+    let forced_dark = platform::forced_dark_for_pref(settings.theme);
+    let vibrancy = settings.vibrancy;
+    let opacity = settings.window_opacity;
+    for handle in cx.windows() {
+        let _ = handle.update(cx, |_, window, _| {
+            platform::apply_window_surface(window, vibrancy, opacity, forced_dark);
+        });
+    }
 }
 
 /// The macOS menu bar. Rebuilt when the language changes, since its labels are
@@ -21,6 +35,8 @@ pub fn install_menus(cx: &mut App) {
     cx.set_menus(vec![gpui::Menu {
         name: "Veloce".into(),
         items: vec![
+            gpui::MenuItem::action(tr("Check for Updates…"), crate::actions::CheckForUpdates),
+            gpui::MenuItem::separator(),
             gpui::MenuItem::action(tr("Settings…"), crate::actions::OpenSettings),
             gpui::MenuItem::separator(),
             gpui::MenuItem::action(tr("Quit Veloce"), crate::actions::Quit),
@@ -55,9 +71,16 @@ pub fn commit(cx: &mut App, change: impl FnOnce(&mut AppSettings)) {
         }
     }
     let language_changed = after.language != before.language;
+    let surface_changed = after.theme != before.theme
+        || after.vibrancy != before.vibrancy
+        || after.window_opacity != before.window_opacity;
+    let snapshot = after.clone();
     cx.set_global(after);
     if language_changed {
         install_menus(cx);
+    }
+    if surface_changed {
+        sync_all_window_surfaces(cx, &snapshot);
     }
     cx.refresh_windows();
 }

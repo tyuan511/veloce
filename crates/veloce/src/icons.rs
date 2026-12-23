@@ -33,6 +33,11 @@ pub const HOME: &str = "icons/house.svg";
 pub const DESKTOP: &str = "icons/monitor.svg";
 pub const DOWNLOAD: &str = "icons/download.svg";
 pub const DISK: &str = "icons/hard-drive.svg";
+pub const SETTINGS: &str = "icons/settings.svg";
+pub const PALETTE: &str = "icons/palette.svg";
+pub const KEYBOARD: &str = "icons/keyboard.svg";
+pub const GLOBE: &str = "icons/globe.svg";
+pub const INFO: &str = "icons/info.svg";
 
 const ICONS: &[(&str, &str)] = &[
     (FOLDER, include_str!("../assets/icons/folder.svg")),
@@ -69,6 +74,11 @@ const ICONS: &[(&str, &str)] = &[
     (DESKTOP, include_str!("../assets/icons/monitor.svg")),
     (DOWNLOAD, include_str!("../assets/icons/download.svg")),
     (DISK, include_str!("../assets/icons/hard-drive.svg")),
+    (SETTINGS, include_str!("../assets/icons/settings.svg")),
+    (PALETTE, include_str!("../assets/icons/palette.svg")),
+    (KEYBOARD, include_str!("../assets/icons/keyboard.svg")),
+    (GLOBE, include_str!("../assets/icons/globe.svg")),
+    (INFO, include_str!("../assets/icons/info.svg")),
 ];
 
 /// Serves the embedded icons to GPUI's SVG renderer.

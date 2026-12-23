@@ -38,6 +38,7 @@ impl Pane {
             .flex_1()
             .min_h_0()
             .overflow_hidden()
+            .pt(px(8.0))
             .child(
                 uniform_list(
                     gpui::ElementId::Name(format!("pane{}-grid", self.side.index()).into()),
@@ -635,13 +636,19 @@ fn render_cell(
             })
             .into_any_element(),
     };
-    // Finder 式选中：灰底只托住图片，名字单独一枚强调色胶囊，整格不上色。
+    // Finder 式选中：柔光玻璃底只托住图片，名字单独一枚强调色胶囊，整格不上色。
     let picture = div()
-        .p_1()
-        .rounded_md()
+        .p(px(5.0))
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(if highlighted {
+            theme::glass_rim()
+        } else {
+            gpui::transparent_black()
+        })
         .when(highlighted, |this| this.bg(theme::bg_selected_inactive()))
         .when(!highlighted, |this| {
-            this.hover(|this| this.bg(theme::bg_raised()))
+            this.hover(|this| this.bg(theme::row_hover()))
         })
         .child(picture);
     let cell = div()
@@ -664,16 +671,19 @@ fn render_cell(
         .child(
             div()
                 .max_w_full()
-                .px_1()
-                .py(px(1.0))
-                .rounded_md()
-                .text_xs()
-                // 默认 text_xs 行高偏松，两行名字显得散，且会顶到格子底部被裁。
-                .line_height(px(14.0))
+                .px(px(6.0))
+                .py(px(2.5))
+                .rounded(px(5.0))
+                .text_size(px(11.5))
+                // 留足下伸字母（g/p/y）和中文第二行的垂直空间，避免蓝底胶囊底部裁字。
+                .line_height(px(15.5))
                 .text_center()
                 .line_clamp(2)
                 .when_some(background, |this, color| this.bg(color))
-                .when(on_accent, |this| this.text_color(gpui::white()))
+                .when(on_accent, |this| {
+                    this.text_color(gpui::white())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                })
                 .child(crate::view::middle_ellipsis(
                     crate::open_with::display_name(&entry.name),
                     150.0,
@@ -697,25 +707,30 @@ pub(super) fn render_column_row(
     } else {
         theme::text()
     };
+    let is_selected = background.is_some();
     div()
         .w_full()
-        .h(px(26.))
-        .px_1()
+        .h(px(27.))
+        .px(px(5.0))
         .child(
             div()
                 .id(gpui::ElementId::Name(id.into()))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2()
+                .gap(px(7.0))
                 .size_full()
-                .px_2()
-                .rounded_md()
+                .px(px(8.0))
+                .rounded(px(7.0))
                 .cursor_pointer()
-                .text_sm()
+                .text_size(px(12.5))
                 .text_color(text)
+                .when(on_accent, |d| d.font_weight(gpui::FontWeight::MEDIUM))
                 .when(dimmed, |this| this.opacity(0.5))
                 .when_some(background, |this, color| this.bg(color))
+                .when(!is_selected, |this| {
+                    this.hover(|this| this.bg(theme::row_hover()))
+                })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(on_click)
                 .when_some(right_click, |this, (entity, position)| {
@@ -765,32 +780,55 @@ fn render_file_detail(entry: &FileEntry) -> AnyElement {
         .flex()
         .flex_col()
         .items_center()
-        .gap_3()
-        .p_4()
-        .child(entry_icon(entry, 96.0))
+        .gap(px(14.0))
+        .p(px(20.0))
         .child(
             div()
-                .text_sm()
+                .size(px(108.0))
+                .rounded(px(20.0))
+                .bg(theme::glass_capsule_bg())
+                .border_1()
+                .border_color(theme::glass_rim())
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(entry_icon(entry, 76.0)),
+        )
+        .child(
+            div()
+                .text_size(px(13.5))
                 .text_center()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme::text())
                 .child(entry.name.clone()),
         )
-        .children(rows.into_iter().map(|(label, value)| {
+        .child(
             div()
                 .w_full()
+                .rounded(px(12.0))
+                .bg(theme::glass_capsule_bg())
+                .border_1()
+                .border_color(theme::glass_rim())
                 .flex()
-                .flex_row()
-                .justify_between()
-                .gap_3()
-                .text_xs()
-                .child(div().text_color(theme::text_faint()).child(label))
-                .child(
+                .flex_col()
+                .children(rows.into_iter().enumerate().map(|(idx, (label, value))| {
                     div()
-                        .text_color(theme::text_muted())
-                        .truncate()
-                        .child(value),
-                )
-        }))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .when(idx > 0, |d| d.border_t_1().border_color(theme::hairline()))
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .gap_3()
+                        .text_size(px(12.0))
+                        .child(div().text_color(theme::text_faint()).child(label))
+                        .child(
+                            div()
+                                .text_color(theme::text())
+                                .truncate()
+                                .child(value),
+                        )
+                })),
+        )
         .into_any_element()
 }

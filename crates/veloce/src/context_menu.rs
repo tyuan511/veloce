@@ -488,9 +488,9 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext) -> Vec<MenuItem> {
 
 pub const MENU_WIDTH: f32 = 248.0;
 pub const SUBMENU_WIDTH: f32 = 208.0;
-pub const ITEM_HEIGHT: f32 = 24.0;
+pub const ITEM_HEIGHT: f32 = 26.0;
 pub const SEPARATOR_HEIGHT: f32 = 9.0;
-pub const MENU_PADDING: f32 = 4.0;
+pub const MENU_PADDING: f32 = 5.0;
 
 /// Total height of a rendered menu, for edge clamping.
 pub fn menu_height(items: &[MenuItem]) -> f32 {

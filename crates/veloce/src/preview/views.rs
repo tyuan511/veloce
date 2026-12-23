@@ -60,7 +60,7 @@ pub(super) fn inline_highlights(inline: &Inline) -> (String, Highlights) {
             styled = true;
         }
         if span.code {
-            style.background_color = Some(theme::bg_hover());
+            style.background_color = Some(theme::accent_soft());
             style.color = Some(theme::accent());
             styled = true;
         }
@@ -260,10 +260,10 @@ fn render_code_block(lang: Option<&str>, text: &str) -> AnyElement {
         .flex()
         .flex_col()
         .p_3()
-        .rounded_md()
-        .bg(theme::bg_raised())
+        .rounded(px(10.0))
+        .bg(theme::glass_capsule_bg())
         .border_1()
-        .border_color(theme::border_soft())
+        .border_color(theme::glass_rim())
         .overflow_hidden()
         .font_family(theme::MONO_FAMILY)
         .text_size(px(11.5))
@@ -320,16 +320,17 @@ fn render_md_table(header: &[Inline], rows: &[Vec<Inline>]) -> AnyElement {
         .flex()
         .flex_col()
         .border_1()
-        .border_color(theme::border_soft())
-        .rounded_md()
+        .border_color(theme::glass_rim())
+        .rounded(px(10.0))
         .overflow_hidden()
         .child(
             div()
                 .flex()
                 .flex_row()
-                .bg(theme::bg_raised())
+                .rounded_t(px(9.0))
+                .bg(theme::glass_capsule_bg())
                 .border_b_1()
-                .border_color(theme::border_soft())
+                .border_color(theme::hairline())
                 .children(header.iter().map(|inline| cell(inline, true))),
         )
         .children(rows.iter().map(|row| {
@@ -337,7 +338,7 @@ fn render_md_table(header: &[Inline], rows: &[Vec<Inline>]) -> AnyElement {
                 .flex()
                 .flex_row()
                 .border_b_1()
-                .border_color(theme::border_soft())
+                .border_color(theme::hairline())
                 .children(row.iter().map(|inline| cell(inline, false)))
         }))
         .into_any_element()
@@ -380,7 +381,9 @@ pub(super) fn table_state(rows: &[Vec<String>], truncated: bool) -> AnyElement {
                         .flex()
                         .flex_row()
                         .when(row_index == 0, |this| {
-                            this.bg(theme::bg_raised()).font_weight(FontWeight::BOLD)
+                            this.rounded_t(px(6.0))
+                                .bg(theme::bg_raised())
+                                .font_weight(FontWeight::BOLD)
                         })
                         .border_b_1()
                         .border_color(theme::border_soft())

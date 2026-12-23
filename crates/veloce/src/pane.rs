@@ -1351,7 +1351,6 @@ impl Pane {
             .flex_1()
             .min_w_0()
             .h_full()
-            .bg(theme::bg_pane())
             .children(tabs)
             .children(filter_bar)
             .child(content)
@@ -1361,61 +1360,91 @@ impl Pane {
 
     fn render_tabs(&self, focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let count = self.tabs.len();
-        let mut row = div()
+        let is_dark = theme::is_dark();
+        let mut rail = div()
             .flex()
             .flex_row()
+            .flex_1()
+            .min_w_0()
             .items_center()
-            .h(px(38.0))
-            .flex_shrink_0()
-            .gap_1()
-            .px_2()
-            .bg(theme::bg_pane());
+            .h(px(28.0))
+            .p(px(2.0))
+            .gap(px(2.0))
+            .rounded_full()
+            .bg(theme::glass_capsule_bg())
+            .border_1()
+            .border_color(theme::glass_rim());
 
         for (index, tab) in self.tabs.iter().enumerate() {
             let active = index == self.active_tab;
             let title = tab.title.clone();
             let entity = cx.entity();
+            let tab_group: gpui::SharedString =
+                format!("pane{}-tab-grp-{index}", self.side.index()).into();
             let mut chip = div()
                 .id(gpui::ElementId::Name(
                     format!("pane{}-tab{index}", self.side.index()).into(),
                 ))
+                .group(tab_group.clone())
                 .flex()
                 .flex_row()
+                .flex_1()
+                .min_w(px(84.0))
+                .max_w(px(210.0))
                 .items_center()
-                .gap_1()
-                .h(px(26.0))
-                .pl_2p5()
-                .pr_1p5()
-                .max_w(px(180.0))
+                .justify_between()
+                .gap(px(5.0))
+                .h_full()
+                .pl(px(10.0))
+                .pr(px(6.0))
                 .rounded_full()
                 .border_1()
-                // 和工具栏的胶囊同一套：选中项是带细边的浅底，其余透明。
+                .cursor_pointer()
                 .when(active, |this| {
-                    this.bg(theme::bg_raised())
-                        .border_color(theme::border_soft())
+                    this.bg(theme::glass_active_pill())
+                        .border_color(theme::glass_rim_strong())
                         .text_color(theme::text())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .when(!is_dark, |d| d.shadow(theme::control_shadow()))
                 })
                 .when(!active, |this| {
                     this.border_color(gpui::transparent_black())
                         .text_color(theme::text_muted())
-                        .hover(|this| this.bg(theme::bg_hover()).text_color(theme::text()))
+                        .hover(|this| {
+                            this.bg(theme::glass_hover_pill())
+                                .text_color(theme::text())
+                        })
                 })
                 .on_click(move |_, _, cx| {
                     entity.update(cx, |pane, cx| pane.select_tab(index, cx));
                 })
                 .child(
-                    svg()
-                        .path(icons::FOLDER)
-                        .w(px(12.))
-                        .h(px(12.))
-                        .flex_shrink_0()
-                        .text_color(if active && focused {
-                            theme::accent()
-                        } else {
-                            theme::text_faint()
-                        }),
-                )
-                .child(div().text_xs().truncate().min_w_0().child(title));
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.5))
+                        .child(
+                            svg()
+                                .path(icons::FOLDER)
+                                .w(px(12.5))
+                                .h(px(12.5))
+                                .flex_shrink_0()
+                                .text_color(if active && focused {
+                                    theme::accent()
+                                } else {
+                                    theme::text_faint()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .truncate()
+                                .min_w_0()
+                                .child(title),
+                        ),
+                );
 
             if count > 1 {
                 let entity = cx.entity();
@@ -1427,11 +1456,13 @@ impl Pane {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .w(px(16.))
-                        .h(px(16.))
+                        .flex_shrink_0()
+                        .size(px(16.))
                         .rounded_full()
-                        .text_color(theme::text_faint())
-                        .hover(|this| this.bg(theme::bg_raised()).text_color(theme::text()))
+                        .opacity(if active { 0.8 } else { 0.0 })
+                        .group_hover(tab_group, |s| s.opacity(1.0))
+                        .hover(|this| this.bg(theme::glass_hover_pill()))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             entity.update(cx, |pane, cx| pane.close_tab(index, cx));
@@ -1439,42 +1470,58 @@ impl Pane {
                         .child(
                             svg()
                                 .path(icons::CLOSE)
-                                .w(px(8.))
-                                .h(px(8.))
-                                .text_color(theme::text_faint()),
+                                .w(px(9.))
+                                .h(px(9.))
+                                .text_color(theme::text_muted()),
                         ),
                 );
             }
-            row = row.child(chip);
+            rail = rail.child(chip);
         }
 
         let entity = cx.entity();
-        row.child(
-            div()
-                .id(gpui::ElementId::Name(
-                    format!("pane{}-newtab", self.side.index()).into(),
-                ))
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(26.))
-                .h(px(26.))
-                .rounded_full()
-                .text_color(theme::text_faint())
-                .hover(|this| this.bg(theme::bg_hover()).text_color(theme::text()))
-                .on_click(move |_, _, cx| {
-                    entity.update(cx, |pane, cx| pane.new_tab(cx));
-                })
-                .child(
-                    svg()
-                        .path(icons::PLUS)
-                        .w(px(10.))
-                        .h(px(10.))
-                        .text_color(theme::text_faint()),
-                ),
-        )
-        .child(div().flex_1())
-        .into_any_element()
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .h(px(38.0))
+            .flex_shrink_0()
+            .gap(px(6.0))
+            .px(px(8.0))
+            .border_b_1()
+            .border_color(theme::hairline())
+            .child(rail)
+            .child(
+                div()
+                    .id(gpui::ElementId::Name(
+                        format!("pane{}-newtab", self.side.index()).into(),
+                    ))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .size(px(28.))
+                    .rounded_full()
+                    .bg(theme::glass_capsule_bg())
+                    .border_1()
+                    .border_color(theme::glass_rim())
+                    .cursor_pointer()
+                    .hover(|this| {
+                        this.bg(theme::glass_hover_pill())
+                            .border_color(theme::glass_rim_strong())
+                    })
+                    .on_click(move |_, _, cx| {
+                        entity.update(cx, |pane, cx| pane.new_tab(cx));
+                    })
+                    .child(
+                        svg()
+                            .path(icons::PLUS)
+                            .w(px(12.))
+                            .h(px(12.))
+                            .text_color(theme::text_muted()),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_filter_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1482,6 +1529,7 @@ impl Pane {
         let total = self.listing.shown_total();
         let input = self.filter_input.clone();
         let entity = cx.entity();
+        let close_entity = entity.clone();
         div()
             // 点到搜索条之外就收起，和 Esc 一样。
             .on_mouse_down_out(move |_, _, cx| {
@@ -1490,28 +1538,61 @@ impl Pane {
             .flex()
             .flex_row()
             .items_center()
-            .gap_2()
-            .h(px(29.0))
+            .h(px(38.0))
             .flex_shrink_0()
-            .px_2()
-            .bg(theme::bg_raised())
+            .px(px(10.0))
             .border_b_1()
-            .border_color(theme::border_soft())
-            .child(
-                svg()
-                    .path(icons::SEARCH)
-                    .w(px(10.))
-                    .h(px(10.))
-                    .flex_shrink_0()
-                    .text_color(theme::accent()),
-            )
-            .child(div().flex_1().min_w_0().child(input))
+            .border_color(theme::hairline())
             .child(
                 div()
-                    .text_xs()
-                    .flex_shrink_0()
-                    .text_color(theme::text_faint())
-                    .child(format!("{matched}/{total}")),
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(26.0))
+                    .px(px(10.0))
+                    .rounded_full()
+                    .bg(theme::glass_capsule_bg())
+                    .border_1()
+                    .border_color(theme::accent())
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(
+                        svg()
+                            .path(icons::SEARCH)
+                            .w(px(12.))
+                            .h(px(12.))
+                            .flex_shrink_0()
+                            .text_color(theme::accent()),
+                    )
+                    .child(div().flex_1().min_w_0().child(input))
+                    .child(crate::ui_kit::pill_badge(
+                        format!("{matched}/{total}"),
+                        theme::accent_soft(),
+                        theme::accent(),
+                    ))
+                    .child(
+                        div()
+                            .id(gpui::ElementId::Name(
+                                format!("pane{}-filter-close", self.side.index()).into(),
+                            ))
+                            .size(px(18.0))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::glass_hover_pill()))
+                            .on_click(move |_, _, cx| {
+                                close_entity.update(cx, |pane, cx| pane.stop_filter(cx));
+                            })
+                            .child(
+                                svg()
+                                    .path(icons::CLOSE)
+                                    .w(px(10.0))
+                                    .h(px(10.0))
+                                    .text_color(theme::text_muted()),
+                            ),
+                    ),
             )
             .into_any_element()
     }
@@ -1522,13 +1603,12 @@ impl Pane {
             .flex()
             .flex_row()
             .items_center()
-            .h(px(22.0))
+            .h(px(28.0))
             .flex_shrink_0()
-            .px_1()
-            .bg(theme::bg_pane())
+            .px(px(6.0))
             .border_b_1()
-            .border_color(theme::border_soft())
-            .child(div().w(px(ICON_WIDTH + 4.0)).flex_shrink_0());
+            .border_color(theme::hairline())
+            .child(div().w(px(ICON_WIDTH + 6.0)).flex_shrink_0());
 
         for (key, label, width) in [
             (SortKey::Name, tr("Name"), None),
@@ -1551,9 +1631,15 @@ impl Pane {
                     .flex()
                     .items_center()
                     .h_full()
-                    .px_2()
-                    .text_xs()
+                    .px(px(8.0))
+                    .text_size(px(11.5))
+                    .font_weight(if active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
                     .flex_shrink_0()
+                    .cursor_pointer()
                     .when_some(width, |this, width| this.w(px(width)).justify_start())
                     .when(width.is_none(), |this| this.flex_1().min_w_0())
                     .text_color(if active {
@@ -1561,7 +1647,7 @@ impl Pane {
                     } else {
                         theme::text_faint()
                     })
-                    .hover(|this| this.text_color(theme::text_muted()))
+                    .hover(|this| this.text_color(theme::text()))
                     .on_click(move |_, _, cx| {
                         entity.update(cx, |pane, cx| pane.sort_by(key, cx));
                     })
@@ -1690,19 +1776,27 @@ impl Pane {
             .flex_row()
             .items_center()
             .justify_center()
-            .gap_2()
+            .gap(px(8.0))
             .h(px(theme::STATUS_HEIGHT))
             .flex_shrink_0()
-            .px_2()
-            .bg(theme::bg_pane())
+            .px(px(12.0))
+            .rounded_b(px(13.0))
+            .bg(theme::surface_1())
             .border_t_1()
-            .border_color(theme::border_soft())
-            .text_xs()
+            .border_color(theme::hairline())
+            .text_size(px(11.5))
             .text_color(theme::text_faint())
             .when(show_folder && !folder.is_empty(), |this| {
                 this.child(
                     div()
                         .flex_shrink_0()
+                        .px(px(7.0))
+                        .py(px(1.0))
+                        .rounded_full()
+                        .bg(theme::glass_capsule_bg())
+                        .border_1()
+                        .border_color(theme::glass_rim())
+                        .text_size(px(10.5))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_muted())
                         .child(folder),
@@ -1710,12 +1804,11 @@ impl Pane {
             })
             .child(div().truncate().min_w_0().child(self.status.clone()))
             .when(self.filter.is_active(), |this| {
-                this.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(theme::accent())
-                        .child(trf("filter: {}", &[self.filter.query()])),
-                )
+                this.child(crate::ui_kit::pill_badge(
+                    trf("filter: {}", &[self.filter.query()]),
+                    theme::accent_soft(),
+                    theme::accent(),
+                ))
             })
             .into_any_element()
     }
@@ -1749,23 +1842,23 @@ fn render_row(
     let kind = crate::info::kind_label(entry);
     let icon = bundle_icon(entry, app_icon, 16.0);
 
-    // Finder semantics: blue highlight in the active pane, grey in the other.
+    // Finder semantics: Apple blue highlight in the active pane, soft glass neutral in the other.
     let on_accent = highlighted && pane_focused;
     let highlight = if pane_focused {
         theme::bg_selected()
     } else {
         theme::bg_selected_inactive()
     };
+    let zebra = !highlighted && position % 2 == 1;
 
     let click_entity = entity.clone();
     let right_entity = entity;
 
-    // The outer wrapper provides the 4px gutter so the highlight reads as an
-    // inset rounded bar rather than a full-bleed stripe.
+    // Inset horizontal gutter so rows read as macOS rounded highlight bars.
     div()
         .w_full()
         .h(px(theme::row_height()))
-        .px_1()
+        .px(px(6.0))
         .child(
             div()
                 .id(gpui::ElementId::Name(
@@ -1775,17 +1868,19 @@ fn render_row(
                 .flex_row()
                 .items_center()
                 .size_full()
-                .rounded_md()
+                .px(px(4.0))
+                .rounded(px(7.0))
                 .cursor_pointer()
                 .when(dimmed, |this| this.opacity(0.5))
                 .when(highlighted, |this| this.bg(highlight))
+                .when(zebra, |this| this.bg(theme::zebra_row()))
                 .when(on_accent, |this| this.text_color(gpui::white()))
                 .when(!on_accent, |this| this.text_color(theme::text()))
                 .hover(|this| {
                     if highlighted {
                         this
                     } else {
-                        this.bg(theme::bg_raised())
+                        this.bg(theme::row_hover())
                     }
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1819,40 +1914,47 @@ fn render_row(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .pl_1()
-                        .text_sm()
+                        .pl(px(6.0))
+                        .text_size(px(13.0))
+                        .when(on_accent, |d| d.font_weight(gpui::FontWeight::MEDIUM))
                         .truncate()
                         .child(name),
                 )
                 .child(
                     div()
                         .w(px(TIME_WIDTH))
-                        .px_2()
+                        .px(px(8.0))
                         .flex_shrink_0()
-                        .text_xs()
+                        .text_size(px(11.5))
                         .when(!on_accent, |this| this.text_color(theme::text_muted()))
-                        .when(on_accent, |this| this.text_color(gpui::white()))
+                        .when(on_accent, |this| {
+                            this.text_color(theme::with_alpha(gpui::white(), 0.90))
+                        })
                         .child(modified),
                 )
                 .child(
                     div()
                         .w(px(SIZE_WIDTH))
-                        .px_2()
+                        .px(px(8.0))
                         .flex_shrink_0()
-                        .text_xs()
+                        .text_size(px(11.5))
                         .when(!on_accent, |this| this.text_color(theme::text_muted()))
-                        .when(on_accent, |this| this.text_color(gpui::white()))
+                        .when(on_accent, |this| {
+                            this.text_color(theme::with_alpha(gpui::white(), 0.90))
+                        })
                         .child(size),
                 )
                 .child(
                     div()
                         .w(px(KIND_WIDTH))
-                        .px_2()
+                        .px(px(8.0))
                         .flex_shrink_0()
                         .truncate()
-                        .text_xs()
+                        .text_size(px(11.5))
                         .when(!on_accent, |this| this.text_color(theme::text_muted()))
-                        .when(on_accent, |this| this.text_color(gpui::white()))
+                        .when(on_accent, |this| {
+                            this.text_color(theme::with_alpha(gpui::white(), 0.90))
+                        })
                         .child(kind),
                 ),
         )
@@ -1909,20 +2011,33 @@ fn render_message(icon: &'static str, title: &str, detail: &str, tint: Hsla) -> 
         .flex_col()
         .items_center()
         .justify_center()
-        .gap_2()
+        .gap(px(10.0))
         .p_6()
-        .child(svg().path(icon).w(px(24.)).h(px(24.)).text_color(tint))
         .child(
             div()
-                .text_sm()
+                .size(px(44.0))
+                .rounded(px(12.0))
+                .bg(theme::glass_capsule_bg())
+                .border_1()
+                .border_color(theme::glass_rim())
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(svg().path(icon).w(px(20.)).h(px(20.)).text_color(tint)),
+        )
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(theme::text_muted())
                 .child(title.to_string()),
         )
         .when(!detail.is_empty(), |this| {
             this.child(
                 div()
-                    .text_xs()
-                    .max_w(px(300.))
+                    .text_size(px(11.5))
+                    .max_w(px(320.))
+                    .text_center()
                     .text_color(theme::text_faint())
                     .child(detail.to_string()),
             )

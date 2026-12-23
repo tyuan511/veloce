@@ -1,0 +1,231 @@
+name: Release Veloce
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  macos:
+    name: macOS ${{ matrix.arch }}
+    if: ${{ !github.event.deleted }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    env:
+      RUST_TARGET: ${{ matrix.target }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --target "$RUST_TARGET" --no-self-update
+
+      - name: Verify tag matches Cargo version
+        id: version
+        run: |
+          version=$(cargo +stable metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "veloce").version')
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME must match the Cargo package version v$version."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare Metal toolchain
+        run: |
+          if ! xcrun metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent metalToolchain
+          fi
+          xcrun metal --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
+          shared-key: release-${{ matrix.target }}
+          save-if: 'false'
+
+      - name: Build release binary
+        run: cargo +stable build --locked --release --target "$RUST_TARGET" --bin veloce
+
+      - name: Import Apple Developer certificate
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          if [[ -z "$APPLE_CERTIFICATE_P12" ]]; then
+            echo "No APPLE_CERTIFICATE_P12 secret configured; skipping Developer ID import."
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/veloce-signing.keychain-db"
+          keychain_pass=$(openssl rand -base64 24)
+          cert_path="$RUNNER_TEMP/certificate.p12"
+          echo "$APPLE_CERTIFICATE_P12" | base64 --decode > "$cert_path"
+
+          security create-keychain -p "$keychain_pass" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_pass" "$keychain"
+          security import "$cert_path" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pass" "$keychain"
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          security default-keychain -s "$keychain"
+          rm -f "$cert_path"
+          security find-identity -v -p codesigning "$keychain"
+
+          if [[ -n "$APPLE_API_KEY_P8" ]]; then
+            api_key_path="$RUNNER_TEMP/AuthKey.p8"
+            echo "$APPLE_API_KEY_P8" | base64 --decode > "$api_key_path"
+            echo "APPLE_API_KEY_PATH=$api_key_path" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build disk image
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: scripts/package-macos.sh "target/$RUST_TARGET/release/veloce" "$VERSION" target/dist
+
+      - name: Clean up signing keychain
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/veloce-signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/certificate.p8" "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/AuthKey.p8"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ env.RUST_TARGET }}
+          path: target/dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    if: ${{ !github.event.deleted }}
+    needs: [macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify release assets
+        run: |
+          expected=(
+            "Veloce-$GITHUB_REF_NAME-macos-arm64.dmg"
+            "Veloce-$GITHUB_REF_NAME-macos-x86_64.dmg"
+          )
+          for name in "${expected[@]}"; do
+            if [[ ! -f "dist/$name" ]]; then
+              echo "::error::Missing release asset dist/$name"
+              exit 1
+            fi
+          done
+          ls -l dist
+
+      - name: Generate latest.json manifest
+        env:
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          dist = Path("dist")
+          repo = os.environ["GH_REPO"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag.lstrip("vV")
+
+          files = sorted(
+              p for p in dist.iterdir()
+              if p.is_file() and p.name != "latest.json"
+          )
+          if not files:
+              raise SystemExit("No release assets found in dist/")
+
+          assets = []
+          for p in files:
+              h = hashlib.sha256()
+              with p.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              assets.append({
+                  "name": p.name,
+                  "size": p.stat().st_size,
+                  "sha256": h.hexdigest(),
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{p.name}",
+              })
+
+          manifest = {
+              "version": version,
+              "tag": tag,
+              "releaseUrl": f"https://github.com/{repo}/releases/tag/{tag}",
+              "publishedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "assets": assets,
+          }
+          (dist / "latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GH_PROMPT_DISABLED: '1'
+        run: |
+          shopt -s nullglob
+          assets=(dist/Veloce-"$GITHUB_REF_NAME"-* dist/latest.json)
+          notes_file="docs/release-note/$GITHUB_REF_NAME.md"
+          notes_args=(--generate-notes)
+          if [[ -f "$notes_file" ]]; then
+            notes_args=(--notes-file "$notes_file")
+          fi
+          if release=$(gh release view "$GITHUB_REF_NAME" --json assets,isDraft 2>/dev/null); then
+            for asset in "${assets[@]}"; do
+              name=$(basename "$asset")
+              if ! jq -e --arg name "$name" 'any(.assets[]; .name == $name)' <<< "$release" >/dev/null; then
+                gh release upload "$GITHUB_REF_NAME" "$asset"
+              fi
+            done
+            if [[ -f "$notes_file" ]]; then
+              gh release edit "$GITHUB_REF_NAME" --notes-file "$notes_file"
+            fi
+            if [[ "$(jq -r .isDraft <<< "$release")" == true ]]; then
+              gh release edit "$GITHUB_REF_NAME" --draft=false
+            fi
+          else
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" --verify-tag \
+              --title "Veloce $GITHUB_REF_NAME" "${notes_args[@]}"
+          fi

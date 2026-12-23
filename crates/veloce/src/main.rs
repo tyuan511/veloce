@@ -27,6 +27,7 @@ mod palette;
 mod pane;
 mod path_query;
 mod persist;
+mod platform;
 mod prefs;
 mod preview;
 mod remote;
@@ -39,6 +40,9 @@ mod terminals;
 mod text_input;
 mod theme;
 mod thumbs;
+mod ui_kit;
+mod updater;
+mod updates;
 mod view;
 mod workspace;
 
@@ -55,17 +59,22 @@ fn main() {
         let (persist, startup) = persist::Persist::open();
         actions::install_keymap(cx, &startup.settings.shortcuts);
         settings_apply::init(cx, startup.settings.clone());
+        updates::UpdateCenter::init(cx);
         cx.set_global(persist.clone());
+        let vibrancy = startup.settings.vibrancy;
+        let opacity = startup.settings.window_opacity;
+        let forced_dark = platform::forced_dark_for_pref(startup.settings.theme);
         let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
         let window = cx
             .open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(720.0), px(460.0))),
+                    window_background: platform::window_background_appearance(vibrancy, opacity),
                     titlebar: Some(gpui::TitlebarOptions {
                         title: Some("Veloce".into()),
                         appears_transparent: true,
-                        traffic_light_position: Some(gpui::point(px(18.0), px(12.0))),
+                        traffic_light_position: Some(gpui::point(px(20.0), px(18.0))),
                     }),
                     ..Default::default()
                 },
@@ -75,6 +84,7 @@ fn main() {
 
         window
             .update(cx, |workspace, window, cx| {
+                platform::apply_window_surface(window, vibrancy, opacity, forced_dark);
                 workspace.start(window, cx);
             })
             .ok();
@@ -82,6 +92,7 @@ fn main() {
         // The Settings window is its own window, so ⌘, and the menu bar are app-level
         // rather than handled by a workspace.
         cx.on_action(|_: &actions::OpenSettings, cx| settings_window::open(cx));
+        cx.on_action(|_: &actions::CheckForUpdates, cx| settings_window::open_updates(cx));
         cx.on_action(|_: &actions::Quit, cx| cx.quit());
         settings_apply::install_menus(cx);
         // Closing the main window ends the app even if Settings is still open.
@@ -92,6 +103,7 @@ fn main() {
         })
         .detach();
 
+        platform::apply_app_icon();
         cx.activate(true);
     });
 }

@@ -30,7 +30,7 @@ use crate::{
     context_menu::{
         ActionItem, AppEntry, MENU_PADDING, MENU_WIDTH, MenuAction, MenuContext, MenuItem,
         MenuTarget, MoreState, OpenWith, build_menu, clamp_origin, favorite_menu, menu_height,
-        more_menu, open_with_menu, sort_menu, view_menu,
+        more_menu, open_with_menu, sort_menu,
     },
     icons,
     info::info_rows,
@@ -42,6 +42,7 @@ use crate::{
     palette::{Palette, PaletteChoice, PaletteEvent, PaletteMode},
     pane::{Pane, PaneEvent, PaneSide, Services, is_app},
     persist::{Persist, Startup as SavedStartup},
+    platform,
     prefs::LayoutPrefs,
     preview::{PreviewEvent, PreviewView},
     mounts::{self, Mounts},
@@ -51,6 +52,11 @@ use crate::{
     tasks_panel::TaskPanel,
     text_input::{TextInput, TextInputEvent},
     theme,
+    ui_kit::{
+        self, ButtonTone, action_button, capsule_divider, glass_capsule, input_frame, key_badge,
+        pill_badge, pill_dropdown_button, pill_icon_button,
+    },
+    updates::UpdateService,
     view::{
         Divider, HANDLE_WIDTH, ViewMode, inspector_from_pointer, pane_widths, panes_area,
         ratio_from_pointer, sidebar_from_pointer,
@@ -361,6 +367,18 @@ impl Workspace {
         self.right.update(cx, |pane, cx| pane.reload(cx));
         self.sync_preview(cx);
         self.retarget_watcher(cx);
+        // Silent background update check after launch so it never competes with initial disk I/O.
+        if cx.global::<AppSettings>().auto_check_updates
+            && let Some(update_center) = cx.try_global::<UpdateService>().map(|s| s.0.clone())
+        {
+            cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(2))
+                    .await;
+                let _ = update_center.update(cx, |center, cx| center.check_updates(cx));
+            })
+            .detach();
+        }
         let handle = self.focus_handle.clone();
         window.focus(&handle);
         self.focus_pane(PaneSide::Left, window, cx);
@@ -442,6 +460,16 @@ impl Workspace {
                 PreviewEvent::OpenWith(at) => workspace.open_apps_menu(*at, cx),
             },
         ));
+
+        // Update service → workspace: refresh toolbar badge and surface notices.
+        if let Some(update_center) = cx.try_global::<UpdateService>().map(|s| s.0.clone()) {
+            subscriptions.push(cx.observe(&update_center, |workspace, center, cx| {
+                if let Some(notice) = center.update(cx, |c, _| c.notice.take()) {
+                    workspace.banner = Some((notice, std::time::Instant::now()));
+                }
+                cx.notify();
+            }));
+        }
 
         subscriptions
     }
@@ -2024,7 +2052,8 @@ impl Render for Workspace {
         let right_focused = focused == PaneSide::Right;
 
         let preview_open = self.focused_pane().read(cx).preview_open;
-        let window_width = f32::from(window.viewport_size().width);
+        // Reserve 9px for the right column's outer gutters (1px left + 8px right).
+        let window_width = (f32::from(window.viewport_size().width) - 9.0).max(0.0);
         let (left_width, right_width) = pane_widths(
             window_width,
             self.sidebar_width,
@@ -2043,25 +2072,72 @@ impl Render for Workspace {
             pane.render_pane(left_focused, window, cx)
         });
         // The left pane takes its share as a fixed width; the right one flexes.
+        let left_card = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .rounded(px(14.0))
+            .bg(theme::workspace_card_bg())
+            .border_1()
+            .border_color(if split && left_focused {
+                theme::glass_rim_strong()
+            } else {
+                theme::glass_rim()
+            })
+            .overflow_hidden()
+            .child(left_pane);
         let left = if split {
             div()
                 .w(px(left_width))
                 .flex_shrink_0()
                 .h_full()
                 .flex()
-                .child(left_pane)
+                .child(left_card)
                 .into_any_element()
         } else {
-            left_pane
+            left_card.into_any_element()
         };
         let right = split.then(|| {
-            self.right.update(cx, |pane, cx| {
+            let right_pane = self.right.update(cx, |pane, cx| {
                 pane.avail_width = right_width;
                 pane.show_folder_name = true;
                 pane.render_pane(right_focused, window, cx)
-            })
+            });
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .rounded(px(14.0))
+                .bg(theme::workspace_card_bg())
+                .border_1()
+                .border_color(if right_focused {
+                    theme::glass_rim_strong()
+                } else {
+                    theme::glass_rim()
+                })
+                .overflow_hidden()
+                .child(right_pane)
         });
-        let preview = preview_open.then(|| self.preview.clone());
+        let preview = preview_open.then(|| {
+            let preview_entity = self.preview.clone();
+            div()
+                .flex()
+                .flex_col()
+                .w(px(inspector_width))
+                .flex_shrink_0()
+                .h_full()
+                .rounded(px(14.0))
+                .bg(theme::glass_island_bg())
+                .border_1()
+                .border_color(theme::glass_rim())
+                .shadow(theme::island_shadow())
+                .overflow_hidden()
+                .child(preview_entity)
+        });
         let palette_open = self.palette.read(cx).open;
         let prompt = self.prompt.as_ref().map(|(kind, input)| {
             let title = match kind {
@@ -2079,9 +2155,10 @@ impl Render for Workspace {
         let tasks = self.tasks.clone();
         let tasks_open = self.tasks_open;
         let palette = self.palette.clone();
-        let sidebar = self.render_sidebar(cx);
+        let sidebar = self.render_sidebar(window, cx);
         let menu = self.render_context_menu(window, cx);
         let info = self.render_info(cx);
+        let active_drag = self.drag;
 
         div()
             .key_context("Workspace")
@@ -2141,57 +2218,74 @@ impl Render for Workspace {
             .flex()
             .flex_row()
             .size_full()
-            .bg(theme::bg())
+            .bg(theme::root_bg())
             .text_color(theme::text())
-            .child(sidebar)
-            .child(resize_handle(
-                "handle-sidebar",
-                Divider::Sidebar,
-                theme::bg(),
-                theme::bg_pane(),
-                cx,
-            ))
             .child(
-                // Everything right of the sidebar: toolbar, then the panes and the
-                // inspector side by side, then the task panel.
                 div()
                     .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(self.render_toolbar(cx))
+                    .flex_row()
+                    .size_full()
+                    .bg(theme::chrome_bg())
+                    .child(sidebar)
+                    .child(resize_handle(
+                        "handle-sidebar",
+                        Divider::Sidebar,
+                        active_drag == Some(Divider::Sidebar),
+                        cx,
+                    ))
                     .child(
+                        // Everything right of the sidebar: unified glass toolbar,
+                        // then floating workspace cards + optional inspector & tasks.
                         div()
                             .flex()
-                            .flex_row()
+                            .flex_col()
                             .flex_1()
-                            .min_h_0()
-                            .child(left)
-                            .when_some(right, |this, right| {
-                                this.child(resize_handle(
-                                    "handle-panes",
-                                    Divider::Panes,
-                                    theme::bg_pane(),
-                                    theme::bg_pane(),
-                                    cx,
-                                ))
-                                .child(right)
-                            })
-                            .when_some(preview, |this, preview| {
-                                this.child(resize_handle(
-                                    "handle-inspector",
-                                    Divider::Inspector,
-                                    theme::bg_pane(),
-                                    theme::bg(),
-                                    cx,
-                                ))
-                                .child(preview)
+                            .min_w_0()
+                            .h_full()
+                            .pl(px(1.0))
+                            .pr(px(8.0))
+                            .pb(px(8.0))
+                            .child(self.render_toolbar(cx))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(left)
+                                    .when_some(right, |this, right| {
+                                        this.child(resize_handle(
+                                            "handle-panes",
+                                            Divider::Panes,
+                                            active_drag == Some(Divider::Panes),
+                                            cx,
+                                        ))
+                                        .child(right)
+                                    })
+                                    .when_some(preview, |this, preview| {
+                                        this.child(resize_handle(
+                                            "handle-inspector",
+                                            Divider::Inspector,
+                                            active_drag == Some(Divider::Inspector),
+                                            cx,
+                                        ))
+                                        .child(preview)
+                                    }),
+                            )
+                            .when(tasks_open, |this| {
+                                this.child(
+                                    div()
+                                        .mt(px(6.0))
+                                        .rounded(px(14.0))
+                                        .bg(theme::glass_island_bg())
+                                        .border_1()
+                                        .border_color(theme::glass_rim())
+                                        .shadow(theme::island_shadow())
+                                        .overflow_hidden()
+                                        .child(tasks),
+                                )
                             }),
-                    )
-                    .when(tasks_open, |this| {
-                        this.child(div().h(px(1.)).bg(theme::border())).child(tasks)
-                    }),
+                    ),
             )
             .when_some(prompt, |this, (title, input)| {
                 this.child(render_prompt(&title, input, cx))
@@ -2209,21 +2303,20 @@ impl Workspace {
         let info = self.info.as_ref()?;
         let rows = info_rows(&info.entry, info.folder_bytes);
         let name = info.entry.name.clone();
-        let icon = crate::pane::entry_icon(&info.entry, 40.0);
+        let icon = crate::pane::entry_icon(&info.entry, 38.0);
         let entity = cx.entity();
+        let close_btn_entity = entity.clone();
 
         Some(
             div()
                 .absolute()
-                .top(px(0.))
-                .left(px(0.))
-                .right(px(0.))
-                .bottom(px(0.))
+                .inset_0()
                 .occlude()
+                .bg(theme::overlay_backdrop())
                 .flex()
                 .items_start()
                 .justify_center()
-                .pt(px(100.))
+                .pt(px(88.))
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     entity.update(cx, |workspace, cx| {
                         workspace.info = None;
@@ -2232,74 +2325,159 @@ impl Workspace {
                 })
                 .child(
                     div()
-                        .w(px(380.))
+                        .w(px(410.))
                         .flex()
                         .flex_col()
-                        .gap_3()
-                        .p_4()
-                        .rounded_lg()
-                        .bg(theme::bg_raised())
+                        .rounded(px(18.0))
+                        .bg(theme::popover_bg())
                         .border_1()
-                        .border_color(theme::border())
-                        .shadow_lg()
+                        .border_color(theme::glass_rim_strong())
+                        .shadow(theme::modal_shadow())
+                        .overflow_hidden()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
+                                .px(px(18.0))
+                                .py(px(14.0))
+                                .border_b_1()
+                                .border_color(theme::hairline())
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap_3()
-                                .child(icon)
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .text_color(theme::text())
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .truncate()
-                                        .child(format!("{name} Properties")),
-                                ),
-                        )
-                        .child(div().h(px(1.)).bg(theme::border_soft()))
-                        .children(rows.into_iter().map(|(label, value)| {
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap_3()
-                                .text_sm()
-                                .child(
-                                    div()
-                                        .w(px(84.))
-                                        .flex_shrink_0()
-                                        .text_color(theme::text_faint())
-                                        .child(label),
-                                )
+                                .justify_between()
+                                .gap(px(12.0))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_color(theme::text())
-                                        .child(value),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(12.0))
+                                        .child(
+                                            div()
+                                                .size(px(46.0))
+                                                .rounded(px(11.0))
+                                                .bg(theme::glass_capsule_bg())
+                                                .border_1()
+                                                .border_color(theme::glass_rim())
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .flex_shrink_0()
+                                                .child(icon),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(14.0))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(theme::text())
+                                                        .truncate()
+                                                        .child(name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(theme::text_faint())
+                                                        .child(tr("Properties")),
+                                                ),
+                                        ),
                                 )
-                        })),
+                                .child(
+                                    div()
+                                        .id("info-close-btn")
+                                        .size(px(26.0))
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme::glass_hover_pill()))
+                                        .on_click(move |_, _, cx| {
+                                            close_btn_entity.update(cx, |workspace, cx| {
+                                                workspace.info = None;
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(
+                                            svg()
+                                                .path(icons::CLOSE)
+                                                .w(px(13.0))
+                                                .h(px(13.0))
+                                                .text_color(theme::text_muted()),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div().p(px(16.0)).child(
+                                div()
+                                    .rounded(px(12.0))
+                                    .bg(theme::glass_capsule_bg())
+                                    .border_1()
+                                    .border_color(theme::glass_rim())
+                                    .flex()
+                                    .flex_col()
+                                    .children(rows.into_iter().enumerate().map(
+                                        |(idx, (label, value))| {
+                                            div()
+                                                .px(px(14.0))
+                                                .py(px(9.5))
+                                                .when(idx > 0, |d| {
+                                                    d.border_t_1().border_color(theme::hairline())
+                                                })
+                                                .flex()
+                                                .flex_row()
+                                                .items_start()
+                                                .justify_between()
+                                                .gap(px(12.0))
+                                                .text_size(px(12.5))
+                                                .child(
+                                                    div()
+                                                        .w(px(88.))
+                                                        .flex_shrink_0()
+                                                        .text_color(theme::text_faint())
+                                                        .child(label),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_right()
+                                                        .text_color(theme::text())
+                                                        .child(value),
+                                                )
+                                        },
+                                    )),
+                            ),
+                        ),
                 )
                 .into_any_element(),
         )
     }
 
-    /// The toolbar over the content area, laid out like Finder's: back/forward and
-    /// the folder name on the left; view, sort, our own panel toggles, a "more"
-    /// menu and search as round icon buttons on the right.
+    /// Unified macOS Liquid Glass titlebar/toolbar modeled on VeloDB and Portus:
+    /// back/forward capsule + folder title on the left, Spotlight-style search
+    /// trigger pill in the center, and grouped glass control capsules on the right.
     fn render_toolbar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let (title, view, sort, can_back, can_forward) = {
+        let (title, remote_badge, view, _sort, can_back, can_forward) = {
             let pane = self.focused_pane().read(cx);
             let uri = pane.current_uri();
             let name = uri.file_name().to_string();
+            let badge = (!uri.scheme.is_local()).then(|| uri.scheme.as_str().to_uppercase());
             (
                 if name.is_empty() {
                     "/".to_string()
                 } else {
                     name
                 },
+                badge,
                 pane.view,
                 pane.sort,
                 pane.can_go_back(),
@@ -2308,160 +2486,310 @@ impl Workspace {
         };
         let preview_open = self.focused_pane().read(cx).preview_open;
         let active_tasks = self.tasks.read(cx).active_count();
+        let update_badge = cx
+            .try_global::<UpdateService>()
+            .and_then(|service| service.0.read(cx).state.badge());
         let entity = cx.entity();
 
-        let view_icon = match view {
-            ViewMode::Icons => icons::VIEW_ICONS,
-            ViewMode::List => icons::VIEW_LIST,
-            ViewMode::Columns => icons::VIEW_COLUMNS,
-        };
-
-        // Back / forward: one pill, two halves.
+        // Back / forward capsule
         let nav = {
             let back = entity.clone();
             let forward = entity.clone();
-            pill()
+            glass_capsule()
                 .child(
-                    icon_button("nav-back", icons::CHEVRON_LEFT, can_back, false).on_click(
-                        move |_, window, cx| {
+                    pill_icon_button("nav-back", icons::CHEVRON_LEFT, can_back, false)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
                             back.update(cx, |workspace, cx| {
                                 workspace.on_go_back(&GoBack, window, cx)
                             });
-                        },
-                    ),
+                        }),
                 )
                 .child(
-                    icon_button("nav-forward", icons::CHEVRON_RIGHT, can_forward, false).on_click(
-                        move |_, window, cx| {
+                    pill_icon_button("nav-forward", icons::CHEVRON_RIGHT, can_forward, false)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
                             forward.update(cx, |workspace, cx| {
                                 workspace.on_go_forward(&GoForward, window, cx)
                             });
-                        },
-                    ),
+                        }),
                 )
         };
 
-        let view_menu_button = {
+        // Center Spotlight / VeloDB-style search trigger capsule
+        let search_trigger = {
             let entity = entity.clone();
-            dropdown_button("toolbar-view", view_icon).on_click(move |event, _, cx| {
-                let at = event.position();
-                entity.update(cx, |workspace, cx| {
-                    workspace.open_toolbar_menu(ToolbarMenu::View, at, cx)
-                });
-            })
-        };
-        let sort_menu_button = {
-            let entity = entity.clone();
-            dropdown_button("toolbar-sort", icons::SORT).on_click(move |event, _, cx| {
-                let at = event.position();
-                entity.update(cx, |workspace, cx| {
-                    workspace.open_toolbar_menu(ToolbarMenu::Sort, at, cx)
-                });
-            })
-        };
-        let _ = sort;
-
-        // Our own switches: split view, preview panel, task panel.
-        let panels = {
-            let split = entity.clone();
-            let preview = entity.clone();
-            let tasks = entity.clone();
-            pill()
+            div()
+                .id("toolbar-search-trigger")
+                .flex_1()
+                .min_w(px(150.0))
+                .max_w(px(360.0))
+                .h(px(28.0))
+                .px(px(11.0))
+                .rounded_full()
+                .bg(theme::glass_capsule_bg())
+                .border_1()
+                .border_color(theme::glass_rim())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .cursor_pointer()
+                .hover(|s| {
+                    s.bg(theme::glass_hover_pill())
+                        .border_color(theme::glass_rim_strong())
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    entity.update(cx, |workspace, cx| {
+                        workspace.open_palette(PaletteMode::Files, window, cx);
+                    });
+                })
                 .child(
-                    icon_button("toolbar-split", icons::SPLIT, true, self.split).on_click(
-                        move |_, window, cx| {
-                            split.update(cx, |workspace, cx| workspace.toggle_split(window, cx));
-                        },
-                    ),
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(
+                            svg()
+                                .path(icons::SEARCH)
+                                .w(px(12.5))
+                                .h(px(12.5))
+                                .flex_shrink_0()
+                                .text_color(theme::text_faint()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(theme::text_faint())
+                                .child(tr("Search files or go to path…")),
+                        ),
+                )
+                .child(key_badge("⌘P"))
+        };
+
+        // Native macOS Finder-style 3-segment View Switcher + Sort dropdown capsule
+        let view_sort_capsule = {
+            let icons_entity = entity.clone();
+            let list_entity = entity.clone();
+            let cols_entity = entity.clone();
+            let sort_entity = entity.clone();
+            glass_capsule()
+                .child(
+                    pill_icon_button(
+                        "toolbar-view-icons",
+                        icons::VIEW_ICONS,
+                        true,
+                        view == ViewMode::Icons,
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        icons_entity.update(cx, |workspace, cx| {
+                            workspace.set_view(ViewMode::Icons, cx)
+                        });
+                    }),
                 )
                 .child(
-                    icon_button("toolbar-preview", icons::EYE, true, preview_open).on_click(
-                        move |_, window, cx| {
-                            preview.update(cx, |workspace, cx| {
+                    pill_icon_button(
+                        "toolbar-view-list",
+                        icons::VIEW_LIST,
+                        true,
+                        view == ViewMode::List,
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        list_entity.update(cx, |workspace, cx| {
+                            workspace.set_view(ViewMode::List, cx)
+                        });
+                    }),
+                )
+                .child(
+                    pill_icon_button(
+                        "toolbar-view-columns",
+                        icons::VIEW_COLUMNS,
+                        true,
+                        view == ViewMode::Columns,
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cols_entity.update(cx, |workspace, cx| {
+                            workspace.set_view(ViewMode::Columns, cx)
+                        });
+                    }),
+                )
+                .child(capsule_divider())
+                .child(
+                    pill_dropdown_button("toolbar-sort", icons::SORT)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |event, _, cx| {
+                            let at = event.position();
+                            sort_entity.update(cx, |workspace, cx| {
+                                workspace.open_toolbar_menu(ToolbarMenu::Sort, at, cx)
+                            });
+                        }),
+                )
+        };
+
+        // Right-side unified Liquid Glass tools capsule (Portus / VeloDB style)
+        let right_tools_capsule = {
+            let split_entity = entity.clone();
+            let preview_entity = entity.clone();
+            let tasks_entity = entity.clone();
+            let more_entity = entity.clone();
+            glass_capsule()
+                .child(
+                    pill_icon_button("toolbar-split", icons::SPLIT, true, self.split)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            split_entity
+                                .update(cx, |workspace, cx| workspace.toggle_split(window, cx));
+                        }),
+                )
+                .child(
+                    pill_icon_button("toolbar-preview", icons::EYE, true, preview_open)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            preview_entity.update(cx, |workspace, cx| {
                                 workspace.on_toggle_preview(&TogglePreview, window, cx)
                             });
-                        },
-                    ),
+                        }),
                 )
                 .child(
-                    icon_button(
+                    pill_icon_button(
                         "toolbar-tasks",
                         icons::TASKS,
                         true,
                         self.tasks_open || active_tasks > 0,
                     )
+                    .relative()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
-                        tasks.update(cx, |workspace, cx| {
+                        tasks_entity.update(cx, |workspace, cx| {
                             workspace.tasks_open = !workspace.tasks_open;
                             let panel = workspace.tasks.clone();
                             panel.update(cx, |panel, cx| panel.toggle(cx));
                             workspace.save_layout(cx);
                             cx.notify();
                         });
+                    })
+                    .when(active_tasks > 0, |btn| {
+                        btn.child(
+                            div()
+                                .absolute()
+                                .top(px(3.0))
+                                .right(px(3.0))
+                                .size(px(5.5))
+                                .rounded_full()
+                                .bg(theme::amber()),
+                        )
                     }),
+                )
+                .child(capsule_divider())
+                .child(
+                    pill_icon_button("toolbar-more", icons::ELLIPSIS, true, false)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |event, _, cx| {
+                            let at = event.position();
+                            more_entity.update(cx, |workspace, cx| {
+                                workspace.open_toolbar_menu(ToolbarMenu::More, at, cx)
+                            });
+                        }),
+                )
+                .child(
+                    pill_icon_button("toolbar-settings", icons::SETTINGS, true, false)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(|_, _, cx| {
+                            crate::settings_window::open(cx);
+                        }),
                 )
         };
 
-        let more = {
-            let entity = entity.clone();
-            pill().child(
-                icon_button("toolbar-more", icons::ELLIPSIS, true, false).on_click(
-                    move |event, _, cx| {
-                        let at = event.position();
-                        entity.update(cx, |workspace, cx| {
-                            workspace.open_toolbar_menu(ToolbarMenu::More, at, cx)
-                        });
-                    },
-                ),
-            )
-        };
-
-        let search = {
-            let entity = entity.clone();
-            pill().child(
-                icon_button("toolbar-search", icons::SEARCH, true, false).on_click(
-                    move |_, window, cx| {
-                        entity.update(cx, |workspace, cx| {
-                            workspace.open_palette(PaletteMode::Files, window, cx);
-                        });
-                    },
-                ),
-            )
-        };
-
         div()
+            .id("workspace-toolbar")
             .flex()
             .flex_row()
             .items_center()
-            .gap_2()
-            .h(px(52.0))
+            .gap(px(10.0))
+            .h(px(44.0))
             .flex_shrink_0()
-            .px_3()
-            .bg(theme::bg_pane())
-            .border_b_1()
-            .border_color(theme::border_soft())
-            .child(nav)
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_base()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme::text())
-                    .child(title),
-            )
-            // Empty space drags the window, as the title bar would.
+            .on_mouse_down(MouseButton::Left, platform::drag_window)
             .child(
                 div()
                     .flex_1()
-                    .h_full()
-                    .window_control_area(gpui::WindowControlArea::Drag),
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(nav)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(14.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child(title),
+                    )
+                    .when_some(remote_badge, |row, scheme| {
+                        row.child(pill_badge(scheme, theme::accent_soft(), theme::accent()))
+                    }),
             )
-            .child(view_menu_button)
-            .child(sort_menu_button)
-            .child(panels)
-            .child(more)
-            .child(search)
+            .child(search_trigger)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .when_some(update_badge, |row, label| {
+                        let is_dark = theme::is_dark();
+                        row.child(
+                            div()
+                                .id("toolbar-update-badge")
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .rounded_full()
+                                .bg(theme::accent_soft())
+                                .border_1()
+                                .border_color(theme::accent_dim())
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(11.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::accent())
+                                .cursor_pointer()
+                                .hover(move |s| {
+                                    s.bg(theme::with_alpha(
+                                        theme::accent(),
+                                        if is_dark { 0.25 } else { 0.18 },
+                                    ))
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(|_, _, cx| {
+                                    crate::settings_window::open_updates(cx);
+                                })
+                                .child(
+                                    svg()
+                                        .path(icons::DOWNLOAD)
+                                        .w(px(12.5))
+                                        .h(px(12.5))
+                                        .flex_shrink_0()
+                                        .text_color(theme::accent()),
+                                )
+                                .child(label),
+                        )
+                    })
+                    .child(view_sort_capsule)
+                    .child(right_tools_capsule),
+            )
             .into_any_element()
     }
 
@@ -2472,17 +2800,11 @@ impl Workspace {
         at: gpui::Point<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let (view, sort, show_hidden, preview_open) = {
+        let (sort, show_hidden, preview_open) = {
             let pane = self.focused_pane().read(cx);
-            (
-                pane.view,
-                pane.sort,
-                pane.listing.show_hidden,
-                pane.preview_open,
-            )
+            (pane.sort, pane.listing.show_hidden, pane.preview_open)
         };
         let items = match which {
-            ToolbarMenu::View => view_menu(view),
             ToolbarMenu::Sort => sort_menu(sort),
             ToolbarMenu::More => more_menu(MoreState {
                 show_hidden,
@@ -2507,9 +2829,8 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Favorites list. Clicking navigates whichever pane has focus, which is
-    /// the dual-pane analogue of Finder's single content area.
-    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// Floating Liquid Glass sidebar island modeled on VeloDB and macOS Finder.
+    fn render_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let here = self.focused_pane().read(cx).current_uri();
         // 远程目录的路径可能和本地某个位置同名，只有本地目录才能高亮本地条目。
         let local_here = here.scheme.is_local();
@@ -2521,19 +2842,34 @@ impl Workspace {
             (tr("Locations"), location_places()),
         ];
 
-        // Room for the window's traffic lights, which sit in the sidebar.
-        let mut column = div().flex().flex_col().gap_0p5().px_2().pt(px(46.));
+        let top_safe = if cfg!(target_os = "macos") && !window.is_fullscreen() {
+            px(38.0)
+        } else {
+            px(10.0)
+        };
+
+        let mut list = div()
+            .id("sidebar-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(10.0))
+            .pb(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+
         let mut index = 0;
-        for (title, places) in sections {
-            column = column.child(
+        for (section_idx, (title, places)) in sections.into_iter().enumerate() {
+            list = list.child(
                 div()
-                    .px_2()
-                    .pt_3()
-                    .pb_1()
-                    .text_xs()
+                    .px(px(9.0))
+                    .pt(if section_idx == 0 { px(4.0) } else { px(14.0) })
+                    .pb(px(4.0))
+                    .text_size(px(10.5))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme::text_faint())
-                    .child(title),
+                    .child(title.to_uppercase()),
             );
             for place in places {
                 let active = local_here && !place.is_file && place_is_current(&place, &current);
@@ -2543,7 +2879,7 @@ impl Workspace {
                 let entity = cx.entity();
                 let menu_entity = cx.entity();
                 let menu_path = place.path.clone();
-                column = column.child(
+                list = list.child(
                     sidebar_row(format!("place-{index}"), active, place.icon, place.label)
                         .on_mouse_down(MouseButton::Right, move |event, _, cx| {
                             let path = menu_path.clone();
@@ -2572,15 +2908,15 @@ impl Workspace {
         }
 
         if !self.connections.is_empty() {
-            column = column.child(
+            list = list.child(
                 div()
-                    .px_2()
-                    .pt_3()
-                    .pb_1()
-                    .text_xs()
+                    .px(px(9.0))
+                    .pt(px(14.0))
+                    .pb(px(4.0))
+                    .text_size(px(10.5))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme::text_faint())
-                    .child(tr("Connections")),
+                    .child(tr("Connections").to_uppercase()),
             );
             let here = self.focused_pane().read(cx).current_uri();
             for connection in &self.connections {
@@ -2588,11 +2924,11 @@ impl Workspace {
                 let active = here.connection_id.as_deref() == Some(&remote::uri_id(connection))
                     && !here.scheme.is_local();
                 let entity = cx.entity();
-                column = column.child(
+                list = list.child(
                     sidebar_row(
                         format!("connection-{id}"),
                         active,
-                        icons::DISK,
+                        icons::GLOBE,
                         connection.name.clone(),
                     )
                     .on_click(move |_, window, cx| {
@@ -2604,48 +2940,96 @@ impl Workspace {
             }
         }
 
-        div()
+        let island = div()
+            .size_full()
+            .rounded(px(16.0))
+            .bg(theme::glass_island_bg())
+            .border_1()
+            .border_color(theme::glass_rim())
+            .shadow(theme::island_shadow())
+            .overflow_hidden()
             .flex()
             .flex_col()
+            .min_h_0()
+            // Draggable safe area clearing macOS traffic lights
+            .child(
+                div()
+                    .h(top_safe)
+                    .w_full()
+                    .flex_shrink_0()
+                    .on_mouse_down(MouseButton::Left, platform::drag_window),
+            )
+            .child(list);
+
+        div()
             .w(px(self.sidebar_width))
             .h_full()
             .flex_shrink_0()
-            .bg(theme::bg())
-            .child(column)
+            .pt(px(8.0))
+            .pl(px(8.0))
+            .pr(px(2.0))
+            .pb(px(8.0))
+            .flex()
+            .child(island)
             .into_any_element()
     }
 }
 
-/// One clickable row in the sidebar: icon and label, highlighted when `active`.
+/// One clickable row in the floating sidebar island: subtle specular rim and
+/// accent indicator pill when active (VeloDB / macOS Settings style).
 fn sidebar_row(
     id: String,
     active: bool,
     icon: &'static str,
     label: String,
 ) -> gpui::Stateful<gpui::Div> {
+    let is_dark = theme::is_dark();
     div()
         .id(gpui::ElementId::Name(id.into()))
+        .relative()
         .flex()
         .flex_row()
         .items_center()
-        .gap_2()
-        .h(px(26.))
-        .px_2()
-        .rounded_md()
+        .gap(px(8.5))
+        .h(px(28.0))
+        .pl(px(11.0))
+        .pr(px(9.0))
+        .rounded(px(9.0))
         .cursor_pointer()
-        .text_sm()
+        .text_size(px(12.5))
+        .border_1()
         .when(active, |this| {
-            this.bg(theme::bg_hover()).text_color(theme::text())
+            this.bg(theme::glass_active_pill())
+                .border_color(theme::glass_rim())
+                .text_color(theme::text())
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .when(!is_dark, |d| d.shadow(theme::control_shadow()))
         })
         .when(!active, |this| {
-            this.text_color(theme::text_muted())
-                .hover(|this| this.bg(theme::bg_raised()).text_color(theme::text()))
+            this.border_color(gpui::transparent_black())
+                .text_color(theme::text_muted())
+                .hover(|this| {
+                    this.bg(theme::glass_hover_pill())
+                        .text_color(theme::text())
+                })
+        })
+        .when(active, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .left(px(2.0))
+                    .top(px(7.0))
+                    .bottom(px(7.0))
+                    .w(px(2.5))
+                    .rounded_full()
+                    .bg(theme::accent()),
+            )
         })
         .child(
             svg()
                 .path(icon)
-                .w(px(15.))
-                .h(px(15.))
+                .w(px(14.5))
+                .h(px(14.5))
                 .flex_shrink_0()
                 .text_color(if active {
                     theme::accent()
@@ -2656,29 +3040,25 @@ fn sidebar_row(
         .child(div().truncate().min_w_0().child(label))
 }
 
-/// A draggable divider between two regions.
-///
-/// The hit area is wider than the 1px line, but it must not look like a stripe of
-/// foreign background: each side is therefore filled with the colour of the
-/// region it borders (`left_bg` / `right_bg`), so the line sits exactly on the
-/// seam and nothing appears to overflow.
+/// A sleek invisible resize gutter with a subtle 2px pill indicator that only
+/// lights up on hover or while actively dragging (VeloDB Liquid Glass style).
 fn resize_handle(
     id: &'static str,
     divider: Divider,
-    left_bg: gpui::Hsla,
-    right_bg: gpui::Hsla,
+    dragging: bool,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let entity = cx.entity();
-    let side = (HANDLE_WIDTH - 1.0) / 2.0;
     div()
         .id(id)
         .group(id)
         .w(px(HANDLE_WIDTH))
         .h_full()
         .flex_shrink_0()
+        .py(px(14.0))
         .flex()
-        .flex_row()
+        .items_center()
+        .justify_center()
         .cursor(gpui::CursorStyle::ResizeLeftRight)
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             entity.update(cx, |workspace, cx| {
@@ -2686,119 +3066,45 @@ fn resize_handle(
                 cx.notify();
             });
         })
-        .child(div().w(px(side)).h_full().bg(left_bg))
         .child(
             div()
-                .w(px(1.))
+                .w(px(2.0))
                 .h_full()
-                .bg(theme::border_soft())
+                .rounded_full()
+                .bg(if dragging {
+                    theme::accent()
+                } else {
+                    gpui::transparent_black()
+                })
                 .group_hover(id, |this| this.bg(theme::accent())),
         )
-        .child(div().w(px(side)).h_full().bg(right_bg))
         .into_any_element()
 }
 
 /// Which toolbar dropdown to open.
 #[derive(Clone, Copy)]
 enum ToolbarMenu {
-    View,
     Sort,
     More,
-}
-
-/// A rounded capsule that groups toolbar buttons, as in Finder.
-fn pill() -> gpui::Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .h(px(32.))
-        .px_0p5()
-        .gap_0p5()
-        .rounded_full()
-        .bg(theme::bg_raised())
-        .border_1()
-        .border_color(theme::border_soft())
-}
-
-/// A round icon button inside a pill. `enabled` greys it out; `active` tints it.
-fn icon_button(
-    id: &'static str,
-    icon: &'static str,
-    enabled: bool,
-    active: bool,
-) -> gpui::Stateful<gpui::Div> {
-    let color = if !enabled {
-        theme::text_faint()
-    } else if active {
-        theme::accent()
-    } else {
-        theme::text_muted()
-    };
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .w(px(30.))
-        .h(px(28.))
-        .rounded_full()
-        .when(active, |this| this.bg(theme::bg_hover()))
-        .when(enabled, |this| {
-            this.cursor_pointer()
-                .hover(|this| this.bg(theme::bg_hover()))
-        })
-        .child(svg().path(icon).w(px(16.)).h(px(16.)).text_color(color))
-}
-
-/// A pill with an icon and a chevron: opens a dropdown menu.
-fn dropdown_button(id: &'static str, icon: &'static str) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_1()
-        .h(px(32.))
-        .pl_3()
-        .pr_2()
-        .rounded_full()
-        .bg(theme::bg_raised())
-        .border_1()
-        .border_color(theme::border_soft())
-        .cursor_pointer()
-        .hover(|this| this.bg(theme::bg_hover()))
-        .child(
-            svg()
-                .path(icon)
-                .w(px(16.))
-                .h(px(16.))
-                .text_color(theme::text_muted()),
-        )
-        .child(
-            svg()
-                .path(icons::CHEVRON_DOWN)
-                .w(px(10.))
-                .h(px(10.))
-                .text_color(theme::text_faint()),
-        )
 }
 
 fn render_prompt(title: &str, input: Entity<TextInput>, cx: &mut Context<Workspace>) -> AnyElement {
     let close_left = cx.entity();
     let close_right = cx.entity();
+    let cancel_entity = cx.entity();
+    let close_x_entity = cx.entity();
+    let confirm_entity = cx.entity();
+    let confirm_input = input.clone();
     // 与命令面板一致：整窗背板，点卡片外面取消，且不穿透到下面。
     div()
         .absolute()
-        .top(px(0.))
-        .left(px(0.))
-        .right(px(0.))
-        .bottom(px(0.))
+        .inset_0()
         .occlude()
+        .bg(theme::overlay_backdrop())
         .flex()
         .items_start()
         .justify_center()
-        .pt(px(120.))
+        .pt(px(110.))
         .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
             close_left.update(cx, |workspace, cx| {
                 workspace.prompt = None;
@@ -2813,41 +3119,106 @@ fn render_prompt(title: &str, input: Entity<TextInput>, cx: &mut Context<Workspa
         })
         .child(
             div()
-                .w(px(420.))
+                .w(px(430.))
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .flex()
                 .flex_col()
-                .gap_2()
-                .p_3()
-                .rounded_lg()
-                .bg(theme::bg_raised())
+                .rounded(px(18.0))
+                .bg(theme::popover_bg())
                 .border_1()
-                .border_color(theme::border())
-                .shadow_lg()
+                .border_color(theme::glass_rim_strong())
+                .shadow(theme::modal_shadow())
+                .overflow_hidden()
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .child(title.to_string()),
-                )
-                .child(
-                    div()
+                        .px(px(18.0))
+                        .py(px(13.0))
+                        .border_b_1()
+                        .border_color(theme::hairline())
                         .flex()
                         .items_center()
-                        .h(px(26.))
-                        .px_2()
-                        .rounded_sm()
-                        .bg(theme::bg())
-                        .border_1()
-                        .border_color(theme::accent_dim())
-                        .child(input),
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::text())
+                                .child(title.to_string()),
+                        )
+                        .child(
+                            div()
+                                .id("prompt-close-x")
+                                .size(px(24.0))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::glass_hover_pill()))
+                                .on_click(move |_, _, cx| {
+                                    close_x_entity.update(cx, |workspace, cx| {
+                                        workspace.prompt = None;
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    svg()
+                                        .path(icons::CLOSE)
+                                        .w(px(12.0))
+                                        .h(px(12.0))
+                                        .text_color(theme::text_muted()),
+                                ),
+                        ),
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(theme::text_faint())
-                        .child(tr("enter to confirm · esc to cancel")),
+                        .p(px(16.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(input_frame(input, None, true))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(theme::text_faint())
+                                .child(tr("enter to confirm · esc to cancel")),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(16.0))
+                        .py(px(11.0))
+                        .rounded_b(px(17.0))
+                        .border_t_1()
+                        .border_color(theme::hairline())
+                        .bg(theme::surface_1())
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(action_button(
+                            "prompt-cancel-btn",
+                            tr("Cancel"),
+                            ButtonTone::Secondary,
+                            move |_, cx| {
+                                cancel_entity.update(cx, |workspace, cx| {
+                                    workspace.prompt = None;
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .child(action_button(
+                            "prompt-confirm-btn",
+                            tr("Confirm"),
+                            ButtonTone::Primary,
+                            move |_, cx| {
+                                let text = confirm_input.read(cx).content().to_string();
+                                confirm_entity.update(cx, |workspace, cx| {
+                                    workspace.commit_prompt(text, cx);
+                                });
+                            },
+                        )),
                 ),
         )
         .into_any_element()
@@ -2856,27 +3227,44 @@ fn render_prompt(title: &str, input: Entity<TextInput>, cx: &mut Context<Workspa
 fn render_banner(message: &str) -> AnyElement {
     div()
         .absolute()
-        .bottom(px(40.))
-        .left(px(0.))
-        .right(px(0.))
-        .flex()
-        .justify_center()
+        .bottom(px(28.))
+        .right(px(22.))
         .child(
             div()
-                .max_w(px(520.))
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .bg(theme::red())
-                .text_color(gpui::white())
-                .text_xs()
-                .child(message.to_string()),
+                .max_w(px(460.))
+                .px(px(14.0))
+                .py(px(9.0))
+                .rounded_full()
+                .bg(theme::popover_bg())
+                .border_1()
+                .border_color(theme::glass_rim_strong())
+                .shadow(theme::glass_shadow())
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .size(px(7.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(theme::accent()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::text())
+                        .child(message.to_string()),
+                ),
         )
         .into_any_element()
 }
 
 /// Build the workspace entity.
 pub fn new_workspace(persist: Persist, startup: SavedStartup, cx: &mut App) -> Entity<Workspace> {
+    let _ = ui_kit::ButtonTone::Secondary;
     cx.new(|cx| Workspace::new(persist, startup, cx))
 }
 

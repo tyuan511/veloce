@@ -1,4 +1,4 @@
-//! Drawing the right-click menu and its flyout.
+//! Drawing the right-click menu and its flyout in macOS Liquid Glass style.
 
 use gpui::{AnyElement, Context, Entity, MouseButton, Window};
 
@@ -116,9 +116,9 @@ fn render_panel(
         .map(|(index, item)| match item {
             MenuItem::Separator => div()
                 .my(px(4.))
-                .mx_2()
+                .mx(px(8.))
                 .h(px(1.))
-                .bg(theme::border_soft())
+                .bg(theme::hairline())
                 .into_any_element(),
             MenuItem::Action(item) => {
                 render_action_row(item, index, level, has_checks, has_icons, hovered, cx)
@@ -143,11 +143,11 @@ fn render_panel(
         .flex()
         .flex_col()
         .p(px(MENU_PADDING))
-        .rounded_lg()
-        .bg(theme::bg_raised())
+        .rounded(px(12.0))
+        .bg(theme::popover_bg())
         .border_1()
-        .border_color(theme::border())
-        .shadow_lg()
+        .border_color(theme::glass_rim_strong())
+        .shadow(theme::glass_shadow())
         // Clicks inside a menu must not reach the dismissing backdrop.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -169,17 +169,17 @@ fn row_shell(
         .flex_row()
         .items_center()
         .justify_between()
-        .gap_4()
+        .gap_3()
         .h(px(ITEM_HEIGHT))
-        .px_2()
-        .rounded_sm()
-        .text_sm()
+        .px(px(9.0))
+        .rounded(px(7.0))
+        .text_size(px(12.5))
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_1()
+                .gap(px(6.0))
                 .min_w_0()
                 .when(has_checks, |this| {
                     this.child(div().w(px(14.)).flex_shrink_0().when_some(
@@ -234,7 +234,7 @@ fn render_action_row(
             if on_row {
                 gpui::white()
             } else if item.enabled {
-                theme::text()
+                theme::accent()
             } else {
                 theme::text_faint()
             }
@@ -244,8 +244,13 @@ fn render_action_row(
     .child(
         div()
             .flex_shrink_0()
-            .text_xs()
-            .opacity(0.7)
+            .text_size(px(11.0))
+            .font_family(theme::MONO_FAMILY)
+            .text_color(if on_row {
+                theme::with_alpha(gpui::white(), 0.85)
+            } else {
+                theme::text_faint()
+            })
             .child(item.shortcut.unwrap_or("")),
     )
     .on_hover(move |hovered, _, cx| {
@@ -271,12 +276,9 @@ fn render_action_row(
         })
         .when(on_row, |this| {
             this.bg(if danger {
-                // 白字要压得住红底：亮色 red 在深色主题里偏浅，悬停时压暗。
-                let mut red = theme::red();
-                red.l = 0.4;
-                red
+                theme::red()
             } else {
-                theme::bg_selected()
+                theme::accent()
             })
         })
         .cursor_pointer()
@@ -315,19 +317,19 @@ fn render_submenu_row(
     .child(
         svg()
             .path(icons::CHEVRON_RIGHT)
-            .w(px(14.))
-            .h(px(14.))
+            .w(px(12.5))
+            .h(px(12.5))
             .flex_shrink_0()
             // SVG 不一定继承行的文字色，显式指定才能保证箭头可见。
             .text_color(if lit {
                 gpui::white()
             } else {
-                theme::text_muted()
+                theme::text_faint()
             }),
     )
     .cursor_pointer()
     .text_color(if lit { gpui::white() } else { theme::text() })
-    .when(lit, |this| this.bg(theme::bg_selected()));
+    .when(lit, |this| this.bg(theme::accent()));
     // Nested flyouts are not needed; a submenu row inside a flyout stays inert.
     if level == Level::Flyout {
         return row.into_any_element();

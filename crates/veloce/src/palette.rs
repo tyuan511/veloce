@@ -451,8 +451,10 @@ fn render_palette(palette: &mut Palette, cx: &mut Context<Palette>) -> AnyElemen
         PaletteMode::Files => {
             if palette.hits.is_empty() {
                 div()
-                    .p_3()
-                    .text_xs()
+                    .px(px(16.0))
+                    .py(px(22.0))
+                    .text_center()
+                    .text_size(px(12.5))
                     .text_color(theme::text_faint())
                     .child(if palette.searching {
                         tr("Searching…").to_string()
@@ -471,7 +473,9 @@ fn render_palette(palette: &mut Palette, cx: &mut Context<Palette>) -> AnyElemen
                     .id("palette-hits")
                     .flex()
                     .flex_col()
-                    .max_h(px(340.))
+                    .gap(px(2.0))
+                    .p(px(6.0))
+                    .max_h(px(360.))
                     .overflow_y_scroll()
                     .children(palette.hits.iter().enumerate().map(|(index, hit)| {
                         let selected = index == palette.cursor;
@@ -486,13 +490,18 @@ fn render_palette(palette: &mut Palette, cx: &mut Context<Palette>) -> AnyElemen
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_2()
-                            .h(px(26.))
-                            .px_2()
+                            .gap(px(9.0))
+                            .h(px(32.))
+                            .px(px(10.0))
+                            .rounded(px(9.0))
+                            .cursor_pointer()
                             .when(selected, |this| {
-                                this.bg(theme::bg_selected()).text_color(gpui::white())
+                                this.bg(theme::accent()).text_color(gpui::white())
                             })
-                            .hover(|this| this.bg(theme::bg_hover()))
+                            .when(!selected, |this| {
+                                this.text_color(theme::text())
+                                    .hover(|this| this.bg(theme::glass_hover_pill()))
+                            })
                             .on_click(move |_, _, cx| {
                                 entity.update(cx, |palette, cx| {
                                     palette.cursor = index;
@@ -506,23 +515,39 @@ fn render_palette(palette: &mut Palette, cx: &mut Context<Palette>) -> AnyElemen
                                     } else {
                                         icons::FILE
                                     })
-                                    .w(px(12.))
-                                    .h(px(12.))
+                                    .w(px(14.))
+                                    .h(px(14.))
                                     .flex_shrink_0()
-                                    .text_color(if hit.is_dir {
-                                        theme::blue()
+                                    .text_color(if selected {
+                                        gpui::white()
+                                    } else if hit.is_dir {
+                                        theme::accent()
                                     } else {
                                         theme::text_muted()
                                     }),
                             )
-                            .child(div().text_xs().flex_shrink_0().child(hit.name.clone()))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(13.0))
+                                    .font_weight(if selected {
+                                        gpui::FontWeight::MEDIUM
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .flex_shrink_0()
+                                    .child(hit.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .when(!selected, |this| this.text_color(theme::text_faint()))
+                                    .text_color(if selected {
+                                        theme::with_alpha(gpui::white(), 0.78)
+                                    } else {
+                                        theme::text_faint()
+                                    })
                                     .child(parent),
                             )
                     }))
@@ -533,7 +558,9 @@ fn render_palette(palette: &mut Palette, cx: &mut Context<Palette>) -> AnyElemen
             .id("palette-commands")
             .flex()
             .flex_col()
-            .max_h(px(340.))
+            .gap(px(2.0))
+            .p(px(6.0))
+            .max_h(px(360.))
             .overflow_y_scroll()
             .children(palette.commands.iter().enumerate().map(|(index, command)| {
                 let selected = index == palette.cursor;
@@ -544,28 +571,74 @@ fn render_palette(palette: &mut Palette, cx: &mut Context<Palette>) -> AnyElemen
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .h(px(26.))
-                    .px_2()
+                    .h(px(32.))
+                    .px(px(10.0))
+                    .rounded(px(9.0))
+                    .cursor_pointer()
                     .when(selected, |this| {
-                        this.bg(theme::bg_selected()).text_color(gpui::white())
+                        this.bg(theme::accent()).text_color(gpui::white())
                     })
-                    .hover(|this| this.bg(theme::bg_hover()))
+                    .when(!selected, |this| {
+                        this.text_color(theme::text())
+                            .hover(|this| this.bg(theme::glass_hover_pill()))
+                    })
                     .on_click(move |_, _, cx| {
                         entity.update(cx, |palette, cx| {
                             palette.cursor = index;
                             palette.activate(cx);
                         });
                     })
-                    .child(div().text_xs().child(tr(command.label)))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(13.0))
+                            .font_weight(if selected {
+                                gpui::FontWeight::MEDIUM
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .child(tr(command.label)),
+                    )
+                    .child(
+                        div()
+                            .px(px(6.5))
+                            .py(px(1.5))
+                            .rounded(px(5.0))
                             .font_family(theme::MONO_FAMILY)
-                            .when(!selected, |this| this.text_color(theme::text_faint()))
+                            .text_size(px(10.5))
+                            .bg(if selected {
+                                theme::with_alpha(gpui::white(), 0.20)
+                            } else {
+                                theme::glass_capsule_bg()
+                            })
+                            .border_1()
+                            .border_color(if selected {
+                                theme::with_alpha(gpui::white(), 0.30)
+                            } else {
+                                theme::glass_rim()
+                            })
+                            .text_color(if selected {
+                                gpui::white()
+                            } else {
+                                theme::text_muted()
+                            })
                             .child(command.hint),
                     )
             }))
             .into_any_element(),
+    };
+
+    let hint_pair = |key: &'static str, label: &'static str| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .child(crate::ui_kit::key_badge(key))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme::text_faint())
+                    .child(label),
+            )
     };
 
     let close_left = entity.clone();
@@ -574,15 +647,13 @@ fn render_palette(palette: &mut Palette, cx: &mut Context<Palette>) -> AnyElemen
     // palette, and `occlude` keeps that click from reaching what lies beneath.
     div()
         .absolute()
-        .top(px(0.))
-        .left(px(0.))
-        .right(px(0.))
-        .bottom(px(0.))
+        .inset_0()
         .occlude()
+        .bg(theme::overlay_backdrop())
         .flex()
         .justify_center()
         .items_start()
-        .pt(px(72.))
+        .pt(px(68.))
         .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
             close_left.update(cx, |palette, cx| palette.close(cx));
         })
@@ -591,28 +662,28 @@ fn render_palette(palette: &mut Palette, cx: &mut Context<Palette>) -> AnyElemen
         })
         .child(
             div()
-                .w(px(560.))
+                .w(px(580.))
                 .flex()
                 .flex_col()
                 // Clicks inside the card must not reach the dismissing backdrop.
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .rounded_lg()
-                .bg(theme::bg_raised())
+                .rounded(px(18.0))
+                .bg(theme::popover_bg())
                 .border_1()
-                .border_color(theme::border())
-                .shadow_lg()
+                .border_color(theme::glass_rim_strong())
+                .shadow(theme::modal_shadow())
                 .overflow_hidden()
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap_2()
-                        .h(px(38.))
-                        .px_3()
+                        .gap(px(10.0))
+                        .h(px(48.))
+                        .px(px(16.0))
                         .border_b_1()
-                        .border_color(theme::border_soft())
+                        .border_color(theme::hairline())
                         .child(
                             svg()
                                 .path(if palette.mode == PaletteMode::Files {
@@ -620,15 +691,43 @@ fn render_palette(palette: &mut Palette, cx: &mut Context<Palette>) -> AnyElemen
                                 } else {
                                     icons::TERMINAL
                                 })
-                                .w(px(13.))
-                                .h(px(13.))
+                                .w(px(15.))
+                                .h(px(15.))
                                 .text_color(theme::accent())
                                 .flex_shrink_0(),
                         )
                         .child(div().flex_1().min_w_0().child(palette.input.clone()))
-                        .child(div().text_xs().text_color(theme::text_faint()).child(title)),
+                        .child(crate::ui_kit::pill_badge(
+                            title,
+                            theme::accent_soft(),
+                            theme::accent(),
+                        )),
                 )
-                .child(rows),
+                .child(rows)
+                .child(
+                    div()
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .rounded_b(px(17.0))
+                        .border_t_1()
+                        .border_color(theme::hairline())
+                        .bg(theme::surface_1())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(12.0))
+                                .child(hint_pair("↑↓", tr("Navigate")))
+                                .child(hint_pair("↵", tr("Open")))
+                                .when(palette.path_mode, |row| {
+                                    row.child(hint_pair("Tab", tr("Complete")))
+                                }),
+                        )
+                        .child(hint_pair("Esc", tr("Close"))),
+                ),
         )
         .into_any_element()
 }

@@ -160,6 +160,43 @@ impl Startup {
     }
 }
 
+/// How update metadata & packages are fetched (auto domestic mirrors vs direct GitHub).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateMirrorPref {
+    /// Automatically prefer fast mirrors with direct GitHub fallback.
+    Auto,
+    /// Connect to GitHub directly without mirrors.
+    Direct,
+}
+
+impl UpdateMirrorPref {
+    pub const ALL: [UpdateMirrorPref; 2] = [UpdateMirrorPref::Auto, UpdateMirrorPref::Direct];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UpdateMirrorPref::Auto => tr("Auto (Mirrors + GitHub)"),
+            UpdateMirrorPref::Direct => tr("Direct GitHub"),
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            UpdateMirrorPref::Auto => "auto",
+            UpdateMirrorPref::Direct => "direct",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|pref| pref.key() == value)
+    }
+}
+
+/// Default window opacity when macOS Liquid Glass vibrancy is enabled.
+pub const DEFAULT_WINDOW_OPACITY: u8 = 86;
+
+/// Preset window opacity choices offered in Settings.
+pub const OPACITY_CHOICES: [u8; 5] = [68, 78, 86, 94, 100];
+
 /// Cache size limits offered in the UI (megabytes).
 pub const CACHE_CHOICES_MB: [u32; 4] = [64, 256, 1024, 4096];
 
@@ -167,6 +204,10 @@ pub const CACHE_CHOICES_MB: [u32; 4] = [64, 256, 1024, 4096];
 pub struct AppSettings {
     pub language: LanguagePref,
     pub theme: ThemePref,
+    /// Native macOS Liquid Glass behind-window blur & translucent surfaces.
+    pub vibrancy: bool,
+    /// Window opacity in `50..=100` when `vibrancy` is enabled.
+    pub window_opacity: u8,
     pub density: Density,
     pub startup: Startup,
     pub default_view: ViewMode,
@@ -181,6 +222,10 @@ pub struct AppSettings {
     pub search_hidden: bool,
     /// Skip what `.gitignore` excludes when searching.
     pub search_respects_gitignore: bool,
+    /// Automatically check for new releases shortly after launch.
+    pub auto_check_updates: bool,
+    /// Preferred update download routing (auto mirrors vs direct GitHub).
+    pub update_mirror: UpdateMirrorPref,
     /// Customised key bindings; anything absent keeps its default.
     pub shortcuts: Overrides,
 }
@@ -192,6 +237,8 @@ impl Default for AppSettings {
         Self {
             language: LanguagePref::System,
             theme: ThemePref::System,
+            vibrancy: true,
+            window_opacity: DEFAULT_WINDOW_OPACITY,
             density: Density::Regular,
             startup: Startup::RestoreSession,
             default_view: ViewMode::List,
@@ -203,6 +250,8 @@ impl Default for AppSettings {
             terminal_app: "Terminal".to_string(),
             search_hidden: false,
             search_respects_gitignore: true,
+            auto_check_updates: true,
+            update_mirror: UpdateMirrorPref::Auto,
             shortcuts: Overrides::new(),
         }
     }
@@ -210,6 +259,8 @@ impl Default for AppSettings {
 
 const K_LANGUAGE: &str = "app.language";
 const K_THEME: &str = "app.theme";
+const K_VIBRANCY: &str = "app.vibrancy";
+const K_WINDOW_OPACITY: &str = "app.window_opacity";
 const K_DENSITY: &str = "app.density";
 const K_STARTUP: &str = "app.startup";
 const K_VIEW: &str = "app.default_view";
@@ -223,6 +274,8 @@ const K_CONFLICT: &str = "app.on_conflict";
 const K_TERMINAL: &str = "app.terminal_app";
 const K_SEARCH_HIDDEN: &str = "app.search_hidden";
 const K_SEARCH_GIT: &str = "app.search_gitignore";
+const K_AUTO_UPDATE: &str = "app.auto_check_updates";
+const K_UPDATE_MIRROR: &str = "app.update_mirror";
 const K_KEYS: &str = "app.shortcuts";
 
 fn parse_bool(value: &str) -> Option<bool> {
@@ -260,6 +313,10 @@ impl AppSettings {
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|mb| CACHE_CHOICES_MB.contains(mb))
             .unwrap_or(defaults.thumbnail_cache_mb);
+        let opacity = text(K_WINDOW_OPACITY)
+            .and_then(|v| v.parse::<u8>().ok())
+            .filter(|v| (50..=100).contains(v))
+            .unwrap_or(defaults.window_opacity);
         Self {
             language: text(K_LANGUAGE)
                 .and_then(|v| LanguagePref::parse(&v))
@@ -267,6 +324,8 @@ impl AppSettings {
             theme: text(K_THEME)
                 .and_then(|v| ThemePref::parse(&v))
                 .unwrap_or(defaults.theme),
+            vibrancy: on_off(K_VIBRANCY, defaults.vibrancy),
+            window_opacity: opacity,
             density: text(K_DENSITY)
                 .and_then(|v| Density::parse(&v))
                 .unwrap_or(defaults.density),
@@ -292,6 +351,10 @@ impl AppSettings {
                 .unwrap_or(defaults.terminal_app),
             search_hidden: on_off(K_SEARCH_HIDDEN, defaults.search_hidden),
             search_respects_gitignore: on_off(K_SEARCH_GIT, defaults.search_respects_gitignore),
+            auto_check_updates: on_off(K_AUTO_UPDATE, defaults.auto_check_updates),
+            update_mirror: text(K_UPDATE_MIRROR)
+                .and_then(|v| UpdateMirrorPref::parse(&v))
+                .unwrap_or(defaults.update_mirror),
             shortcuts: text(K_KEYS).map(|v| keymap::parse(&v)).unwrap_or_default(),
         }
     }
@@ -301,6 +364,8 @@ impl AppSettings {
         vec![
             (K_LANGUAGE, self.language.key().to_string()),
             (K_THEME, self.theme.key().to_string()),
+            (K_VIBRANCY, flag(self.vibrancy)),
+            (K_WINDOW_OPACITY, self.window_opacity.clamp(50, 100).to_string()),
             (K_DENSITY, self.density.key().to_string()),
             (K_STARTUP, self.startup.key().to_string()),
             (K_VIEW, view_key(self.default_view).to_string()),
@@ -314,8 +379,19 @@ impl AppSettings {
             (K_TERMINAL, self.terminal_app.clone()),
             (K_SEARCH_HIDDEN, flag(self.search_hidden)),
             (K_SEARCH_GIT, flag(self.search_respects_gitignore)),
+            (K_AUTO_UPDATE, flag(self.auto_check_updates)),
+            (K_UPDATE_MIRROR, self.update_mirror.key().to_string()),
             (K_KEYS, keymap::serialize(&self.shortcuts)),
         ]
+    }
+
+    /// Effective window opacity taking the vibrancy toggle into account.
+    pub fn effective_window_opacity(&self) -> u8 {
+        if self.vibrancy {
+            self.window_opacity.clamp(50, 100)
+        } else {
+            100
+        }
     }
 
     /// The thumbnail cache limit in bytes.
@@ -365,6 +441,8 @@ mod tests {
         let settings = AppSettings {
             language: LanguagePref::Chinese,
             theme: ThemePref::Dark,
+            vibrancy: false,
+            window_opacity: 78,
             density: Density::Comfortable,
             startup: Startup::HomeFolder,
             default_view: ViewMode::Icons,
@@ -380,6 +458,8 @@ mod tests {
             terminal_app: "iTerm".into(),
             search_hidden: true,
             search_respects_gitignore: false,
+            auto_check_updates: false,
+            update_mirror: UpdateMirrorPref::Direct,
             shortcuts: Overrides::new(),
         };
         let entries = settings.entries();
@@ -418,7 +498,28 @@ mod tests {
         keys.sort();
         keys.dedup();
         assert_eq!(keys.len(), before, "duplicate key");
-        assert_eq!(before, 16);
+        assert_eq!(before, 20);
+    }
+
+    #[test]
+    fn out_of_range_window_opacity_falls_back_to_default() {
+        let too_low = AppSettings::from_lookup(lookup(&[(K_WINDOW_OPACITY, "10")]));
+        let too_high = AppSettings::from_lookup(lookup(&[(K_WINDOW_OPACITY, "150")]));
+        let bad_str = AppSettings::from_lookup(lookup(&[(K_WINDOW_OPACITY, "glass")]));
+        let valid = AppSettings::from_lookup(lookup(&[(K_WINDOW_OPACITY, "72")]));
+        assert_eq!(too_low.window_opacity, DEFAULT_WINDOW_OPACITY);
+        assert_eq!(too_high.window_opacity, DEFAULT_WINDOW_OPACITY);
+        assert_eq!(bad_str.window_opacity, DEFAULT_WINDOW_OPACITY);
+        assert_eq!(valid.window_opacity, 72);
+        assert_eq!(
+            AppSettings {
+                vibrancy: false,
+                window_opacity: 72,
+                ..Default::default()
+            }
+            .effective_window_opacity(),
+            100
+        );
     }
 
     #[test]
