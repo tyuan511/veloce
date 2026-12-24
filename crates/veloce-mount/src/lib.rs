@@ -28,6 +28,7 @@ use vfs_core::{
 pub struct Mounted {
     mountpoint: PathBuf,
     fuse: usize,
+    lib: &'static ffi::LibFuse,
 }
 
 impl Mounted {
@@ -44,7 +45,7 @@ impl Drop for Mounted {
         if !umount(&self.mountpoint, false) {
             umount(&self.mountpoint, true);
         }
-        unsafe { ffi::fuse_exit(self.fuse as *mut c_void) };
+        unsafe { (self.lib.fuse_exit)(self.fuse as *mut c_void) };
     }
 }
 
@@ -77,16 +78,9 @@ fn umount(mountpoint: &Path, force: bool) -> bool {
     }
 }
 
-/// Where the FUSE library has to be for mounting to work: FUSE-T or macFUSE.
-const LIBRARIES: [&str; 2] = [
-    "/usr/local/lib/libfuse-t.dylib",
-    "/usr/local/lib/libfuse.2.dylib",
-];
-
-/// Whether a FUSE implementation is installed. Checked before touching libfuse,
-/// because it is linked weakly and calling into a missing one would crash.
+/// Whether a FUSE implementation is installed.
 pub fn fuse_installed() -> bool {
-    LIBRARIES.iter().any(|path| Path::new(path).exists())
+    ffi::fuse_installed()
 }
 
 // ---- callbacks ----------------------------------------------------------------------
@@ -94,7 +88,7 @@ pub fn fuse_installed() -> bool {
 fn state<'a>() -> &'a RemoteFs {
     // SAFETY: `private_data` is the `RemoteFs` handed to `fuse_new`, which outlives the
     // session loop that makes these calls.
-    unsafe { &*((*ffi::fuse_get_context()).private_data as *const RemoteFs) }
+    unsafe { &*((*((ffi::loaded().fuse_get_context)())).private_data as *const RemoteFs) }
 }
 
 fn path_arg<'a>(path: *const c_char) -> Option<&'a str> {
@@ -227,9 +221,7 @@ pub fn mount(
     mountpoint: &Path,
     volume_name: &str,
 ) -> Result<Mounted, String> {
-    if !fuse_installed() {
-        return Err("FUSE-T is not installed (https://www.fuse-t.org)".to_string());
-    }
+    let lib = ffi::load()?;
     std::fs::create_dir_all(mountpoint)
         .map_err(|error| format!("{}: {error}", mountpoint.display()))?;
     // A crash leaves the previous mount behind, which makes this folder hang. Nothing
@@ -250,12 +242,13 @@ pub fn mount(
     let (ready, started) = mpsc::channel::<Result<usize, String>>();
     std::thread::Builder::new()
         .name("veloce-fuse".into())
-        .spawn(move || run_session(filesystem, point, options, ready))
+        .spawn(move || run_session(lib, filesystem, point, options, ready))
         .map_err(|error| error.to_string())?;
     match started.recv() {
         Ok(Ok(fuse)) => Ok(Mounted {
             mountpoint: mountpoint.to_path_buf(),
             fuse,
+            lib,
         }),
         Ok(Err(message)) => Err(message),
         Err(_) => Err("the mount thread stopped before it finished starting".to_string()),
@@ -265,6 +258,7 @@ pub fn mount(
 /// Own the whole life of one mount on its own thread: mount, serve until unmounted,
 /// then tear down.
 fn run_session(
+    lib: &'static ffi::LibFuse,
     filesystem: Box<RemoteFs>,
     point: CString,
     options: String,
@@ -310,16 +304,16 @@ fn run_session(
         };
         for arg in ["veloce", "-o", options.as_str()] {
             let arg = CString::new(arg).unwrap_or_default();
-            ffi::fuse_opt_add_arg(&mut args, arg.as_ptr());
+            (lib.fuse_opt_add_arg)(&mut args, arg.as_ptr());
         }
-        let channel = ffi::fuse_mount(point.as_ptr(), &mut args);
+        let channel = (lib.fuse_mount)(point.as_ptr(), &mut args);
         if channel.is_null() {
-            ffi::fuse_opt_free_args(&mut args);
+            (lib.fuse_opt_free_args)(&mut args);
             drop(Box::from_raw(private));
             let _ = ready.send(Err("the FUSE mount was refused".to_string()));
             return;
         }
-        let fuse = ffi::fuse_new(
+        let fuse = (lib.fuse_new)(
             channel,
             &mut args,
             &operations,
@@ -327,17 +321,17 @@ fn run_session(
             private.cast::<c_void>(),
         );
         if fuse.is_null() {
-            ffi::fuse_unmount(point.as_ptr(), channel);
-            ffi::fuse_opt_free_args(&mut args);
+            (lib.fuse_unmount)(point.as_ptr(), channel);
+            (lib.fuse_opt_free_args)(&mut args);
             drop(Box::from_raw(private));
             let _ = ready.send(Err("FUSE could not create the filesystem".to_string()));
             return;
         }
         let _ = ready.send(Ok(fuse as usize));
-        ffi::fuse_loop(fuse);
-        ffi::fuse_unmount(point.as_ptr(), channel);
-        ffi::fuse_destroy(fuse);
-        ffi::fuse_opt_free_args(&mut args);
+        (lib.fuse_loop)(fuse);
+        (lib.fuse_unmount)(point.as_ptr(), channel);
+        (lib.fuse_destroy)(fuse);
+        (lib.fuse_opt_free_args)(&mut args);
         drop(Box::from_raw(private));
     }
 }

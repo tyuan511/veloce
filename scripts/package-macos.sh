@@ -45,8 +45,10 @@ cp "$repo_root/packaging/macos/Info.plist" "$contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $version" "$contents/Info.plist"
 
 plutil -lint "$contents/Info.plist"
+entitlements="$repo_root/packaging/macos/entitlements.plist"
+plutil -lint "$entitlements"
 if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
-  codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$app"
+  codesign --force --options runtime --entitlements "$entitlements" --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$app"
 else
   codesign --force --sign - "$app"
 fi

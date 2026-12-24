@@ -10,3 +10,6 @@ rust-version.workspace = true
 vfs-core = { path = "../vfs-core" }
 futures.workspace = true
 libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
