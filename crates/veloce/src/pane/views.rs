@@ -33,8 +33,10 @@ impl Pane {
         let entity = cx.entity();
         let selected = self.listing.selected.clone();
         let cursor = self.listing.visible_cursor();
+        let marquee = self.render_marquee_overlay(8.0);
 
         div()
+            .relative()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
@@ -85,6 +87,7 @@ impl Pane {
                 .track_scroll(self.scroll.clone())
                 .h_full(),
             )
+            .children(marquee)
             .into_any_element()
     }
 
@@ -393,44 +396,59 @@ impl Pane {
         let entity = cx.entity();
         let selected = self.listing.selected.clone();
         let cursor = self.listing.visible_cursor();
-        uniform_list(
-            gpui::ElementId::Name(format!("pane{side}-activecol").into()),
-            count,
-            cx.processor(move |pane, range: std::ops::Range<usize>, _window, _cx| {
-                range
-                    .filter_map(|position| {
-                        let index = *pane.listing.visible.get(position)?;
-                        let entry = pane.listing.entries.get(index)?.clone();
-                        let highlighted = selected.contains(&index) || Some(position) == cursor;
-                        let (background, on_accent) = highlight_colors(highlighted, focused);
-                        let click = entity.clone();
-                        let right = entity.clone();
-                        let dimmed = pane.is_cut(&entry);
-                        Some(render_column_row(
-                            format!("pane{side}-activecol-{position}"),
-                            &entry,
-                            background,
-                            on_accent,
-                            dimmed,
-                            move |event: &ClickEvent, _, cx| {
-                                let shift = event.modifiers().shift;
-                                let double = event.click_count() >= 2;
-                                click.update(cx, |pane, cx| {
-                                    pane.set_cursor_position(position, shift, cx);
-                                    if double {
-                                        pane.activate_cursor(cx);
-                                    }
-                                });
-                            },
-                            Some((right, position)),
-                        ))
-                    })
-                    .collect()
-            }),
-        )
-        .track_scroll(self.scroll.clone())
-        .h_full()
-        .into_any_element()
+        let marquee = self.render_marquee_overlay(0.0);
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .child(
+                uniform_list(
+                    gpui::ElementId::Name(format!("pane{side}-activecol").into()),
+                    count,
+                    cx.processor(move |pane, range: std::ops::Range<usize>, _window, _cx| {
+                        range
+                            .filter_map(|position| {
+                                let index = *pane.listing.visible.get(position)?;
+                                let entry = pane.listing.entries.get(index)?.clone();
+                                let highlighted =
+                                    selected.contains(&index) || Some(position) == cursor;
+                                let (background, on_accent) =
+                                    highlight_colors(highlighted, focused);
+                                let click = entity.clone();
+                                let right = entity.clone();
+                                let dimmed = pane.is_cut(&entry);
+                                Some(render_column_row(
+                                    format!("pane{side}-activecol-{position}"),
+                                    &entry,
+                                    background,
+                                    on_accent,
+                                    dimmed,
+                                    move |event: &ClickEvent, _, cx| {
+                                        let shift = event.modifiers().shift;
+                                        let cmd = event.modifiers().platform;
+                                        let double = event.click_count() >= 2;
+                                        click.update(cx, |pane, cx| {
+                                            if cmd && !double {
+                                                pane.toggle_selection_position(position, cx);
+                                            } else {
+                                                pane.set_cursor_position(position, shift, cx);
+                                                if double {
+                                                    pane.activate_cursor(cx);
+                                                }
+                                            }
+                                        });
+                                    },
+                                    Some((right, position)),
+                                ))
+                            })
+                            .collect()
+                    }),
+                )
+                .track_scroll(self.scroll.clone())
+                .h_full(),
+            )
+            .children(marquee)
+            .into_any_element()
     }
 
     /// A read-only column fed from the cache. `through` is the child folder to
@@ -550,11 +568,16 @@ pub(super) fn attach_pointer(
     item.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |event, _, cx| {
             let shift = event.modifiers().shift;
+            let cmd = event.modifiers().platform;
             let double = event.click_count() >= 2;
             click_entity.update(cx, |pane, cx| {
-                pane.set_cursor_position(position, shift, cx);
-                if double {
-                    pane.activate_cursor(cx);
+                if cmd && !double {
+                    pane.toggle_selection_position(position, cx);
+                } else {
+                    pane.set_cursor_position(position, shift, cx);
+                    if double {
+                        pane.activate_cursor(cx);
+                    }
                 }
             });
         })
@@ -632,7 +655,7 @@ fn render_cell(
             .justify_center()
             .child(match app_icon {
                 Some(_) => super::bundle_icon(entry, app_icon, THUMB_BOX),
-                None => entry_icon(entry, 48.0),
+                None => entry_icon(entry, 58.0),
             })
             .into_any_element(),
     };
@@ -651,18 +674,17 @@ fn render_cell(
             this.hover(|this| this.bg(theme::row_hover()))
         })
         .child(picture);
-    let cell = div()
+    // Only the tight icon + label content intercepts clicks; the surrounding grid
+    // slot stays blank canvas so dragging from between or below icons starts a
+    // Finder-style rubber-band marquee.
+    let target = div()
         .id(gpui::ElementId::Name(
             format!("{side}-cell-{position}").into(),
         ))
         .flex()
         .flex_col()
         .items_center()
-        .w(px(ICON_CELL_W))
-        .h(px(ICON_CELL_H))
-        .flex_shrink_0()
-        .pt_1()
-        .px_1()
+        .max_w_full()
         .gap_1()
         .cursor_pointer()
         .when(dimmed, |this| this.opacity(0.5))
@@ -689,7 +711,17 @@ fn render_cell(
                     150.0,
                 )),
         );
-    attach_pointer(cell, position, entity).into_any_element()
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .w(px(ICON_CELL_W))
+        .h(px(ICON_CELL_H))
+        .flex_shrink_0()
+        .pt_1()
+        .px_1()
+        .child(attach_pointer(target, position, entity))
+        .into_any_element()
 }
 
 /// One row in a column: small icon, name, and a chevron for folders.

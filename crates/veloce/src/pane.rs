@@ -38,12 +38,16 @@ use crate::{
     file_icons,
     history::History,
     icons,
-    listing::{Listing, cycle_index, index_after_close},
+    listing::{Listing, MarqueeMode, cycle_index, index_after_close},
     persist::{Persist, folder_key},
     settings::AppSettings,
     text_input::{TextInput, TextInputEvent},
     theme,
-    view::{GridMove, ViewMode, grid_move, min_content_width},
+    view::{
+        GridMove, ICON_CELL_H, MARQUEE_DRAG_THRESHOLD, RectF, ViewMode, grid_move, grid_rows,
+        marquee_auto_scroll_delta, marquee_exceeds_threshold, marquee_hits_icons,
+        marquee_hits_list, min_content_width,
+    },
 };
 
 /// Icon / size / time column widths, shared by the header and every row so they
@@ -168,6 +172,21 @@ pub enum PaneEvent {
     SelectionChanged,
 }
 
+/// Active Finder-style rubber-band selection drag inside a pane.
+struct MarqueeState {
+    /// Drag origin in scrollable content coordinates (relative to the list viewport).
+    anchor_content: (f32, f32),
+    /// Current pointer in scrollable content coordinates.
+    current_content: (f32, f32),
+    /// Last pointer in window coordinates, kept for edge auto-scrolling.
+    last_window_pos: (f32, f32),
+    /// Entry indices selected before the drag began (used by Shift / Command drag).
+    base_selected: Vec<usize>,
+    mode: MarqueeMode,
+    /// Becomes true once the pointer clears `MARQUEE_DRAG_THRESHOLD`.
+    active: bool,
+}
+
 /// Jump targets for `gg` / `G`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JumpTarget {
@@ -219,6 +238,8 @@ pub struct Pane {
     last_g: Option<Instant>,
     /// Directory to put the cursor on once the next listing lands (set by `h`).
     pending_focus: Option<VfsUri>,
+    /// Active rubber-band drag selection, if the user is dragging on blank space.
+    marquee: Option<MarqueeState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -285,6 +306,7 @@ impl Pane {
             listing_token: Arc::new(AtomicBool::new(false)),
             last_g: None,
             pending_focus: None,
+            marquee: None,
             _subscriptions: subscriptions,
         }
     }
@@ -306,6 +328,7 @@ impl Pane {
 
     /// Stream the current directory in. The first chunk paints, the rest appends.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.marquee = None;
         let uri = self.current_uri();
         self.listed_from = Some(uri.clone());
 
@@ -521,6 +544,7 @@ impl Pane {
     /// Show a folder without touching the history (Back/Forward and `navigate_to`
     /// both end here).
     fn show_uri(&mut self, uri: VfsUri, cx: &mut Context<Self>) {
+        self.marquee = None;
         self.apply_folder_prefs(&uri);
         self.tabs[self.active_tab].uri = uri.clone();
         self.tabs[self.active_tab].title = uri.file_name().to_string();
@@ -534,10 +558,248 @@ impl Pane {
     }
 
     pub fn set_cursor_position(&mut self, position: usize, extend: bool, cx: &mut Context<Self>) {
+        self.marquee = None;
         self.listing.set_cursor(position, extend);
         self.refresh_status();
         cx.emit(PaneEvent::SelectionChanged);
         cx.notify();
+    }
+
+    /// Finder-style `⌘ + Click` toggle of one visible item.
+    pub fn toggle_selection_position(&mut self, position: usize, cx: &mut Context<Self>) {
+        self.marquee = None;
+        self.listing.toggle_position(position);
+        self.refresh_status();
+        cx.emit(PaneEvent::SelectionChanged);
+        cx.notify();
+    }
+
+    // ---- rubber-band / marquee drag selection ------------------------------
+
+    /// Whether a blank-space marquee drag is currently in progress.
+    pub fn is_marquee_active(&self) -> bool {
+        self.marquee.is_some()
+    }
+
+    fn scroll_viewport(&self) -> Option<(RectF, (f32, f32))> {
+        let state = self.scroll.0.borrow();
+        let bounds = state.base_handle.bounds();
+        let w = f32::from(bounds.size.width);
+        let h = f32::from(bounds.size.height);
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        let left = f32::from(bounds.origin.x);
+        let top = f32::from(bounds.origin.y);
+        let offset = state.base_handle.offset();
+        Some((
+            RectF {
+                left,
+                top,
+                right: left + w,
+                bottom: top + h,
+            },
+            (f32::from(offset.x), f32::from(offset.y)),
+        ))
+    }
+
+    fn content_height(&self) -> f32 {
+        match self.view {
+            ViewMode::Icons => {
+                grid_rows(self.listing.len(), self.grid_cols.max(1)) as f32 * ICON_CELL_H
+            }
+            ViewMode::List => self.listing.len() as f32 * theme::row_height(),
+            ViewMode::Columns => self.listing.len() as f32 * 27.0,
+        }
+    }
+
+    /// Start tracking a blank-space press for Finder-style rubber-band selection.
+    pub fn begin_marquee(
+        &mut self,
+        position: gpui::Point<gpui::Pixels>,
+        modifiers: gpui::Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = if modifiers.platform {
+            MarqueeMode::Toggle
+        } else if modifiers.shift {
+            MarqueeMode::Add
+        } else {
+            MarqueeMode::Replace
+        };
+        let mut base_selected = self.listing.selected.clone();
+        if base_selected.is_empty()
+            && let Some(cursor_pos) = self.listing.visible_cursor()
+            && let Some(&entry_idx) = self.listing.visible.get(cursor_pos)
+        {
+            base_selected.push(entry_idx);
+        }
+        if mode == MarqueeMode::Replace {
+            self.listing.deselect_all();
+            self.refresh_status();
+        }
+        cx.emit(PaneEvent::SelectionChanged);
+
+        if self.listing.is_empty() {
+            self.marquee = None;
+            cx.notify();
+            return;
+        }
+        let Some((bounds, (sx, sy))) = self.scroll_viewport() else {
+            self.marquee = None;
+            cx.notify();
+            return;
+        };
+        let wx = f32::from(position.x);
+        let wy = f32::from(position.y);
+        let anchor_content = (wx - bounds.left - sx, wy - bounds.top - sy);
+        self.marquee = Some(MarqueeState {
+            anchor_content,
+            current_content: anchor_content,
+            last_window_pos: (wx, wy),
+            base_selected,
+            mode,
+            active: false,
+        });
+
+        // Edge auto-scroll loop: runs only while `self.marquee` is `Some`.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep_going = this
+                    .update(cx, |pane, cx| pane.tick_marquee_scroll(cx))
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.notify();
+    }
+
+    /// Update an in-progress marquee drag from a window-level pointer move.
+    pub fn update_marquee(
+        &mut self,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(marquee) = self.marquee.as_mut() else {
+            return;
+        };
+        marquee.last_window_pos = (f32::from(position.x), f32::from(position.y));
+        self.refresh_marquee_selection(cx);
+    }
+
+    fn refresh_marquee_selection(&mut self, cx: &mut Context<Self>) {
+        let Some((bounds, (sx, sy))) = self.scroll_viewport() else {
+            return;
+        };
+        let (rect, base_selected, mode) = {
+            let Some(m) = self.marquee.as_mut() else {
+                return;
+            };
+            m.current_content = (
+                m.last_window_pos.0 - bounds.left - sx,
+                m.last_window_pos.1 - bounds.top - sy,
+            );
+            if !m.active
+                && marquee_exceeds_threshold(
+                    m.anchor_content,
+                    m.current_content,
+                    MARQUEE_DRAG_THRESHOLD,
+                )
+            {
+                m.active = true;
+            }
+            if !m.active {
+                return;
+            }
+            (
+                RectF::from_points(m.anchor_content, m.current_content),
+                m.base_selected.clone(),
+                m.mode,
+            )
+        };
+
+        let hits = match self.view {
+            ViewMode::Icons => marquee_hits_icons(rect, self.listing.len(), self.grid_cols),
+            ViewMode::List => {
+                marquee_hits_list(rect, self.listing.len(), theme::row_height(), bounds.width())
+            }
+            ViewMode::Columns => {
+                marquee_hits_list(rect, self.listing.len(), 27.0, bounds.width())
+            }
+        };
+        self.listing.apply_marquee(&hits, &base_selected, mode);
+        self.refresh_status();
+        cx.emit(PaneEvent::SelectionChanged);
+        cx.notify();
+    }
+
+    fn tick_marquee_scroll(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(m) = self.marquee.as_ref() else {
+            return false;
+        };
+        if !m.active {
+            return true;
+        }
+        let last_y = m.last_window_pos.1;
+        let Some((bounds, (sx, sy))) = self.scroll_viewport() else {
+            return true;
+        };
+        let delta = marquee_auto_scroll_delta(last_y - bounds.top, bounds.height());
+        if delta != 0.0 {
+            let min_y = -(self.content_height() - bounds.height()).max(0.0);
+            let new_y = (sy + delta).clamp(min_y, 0.0);
+            if (new_y - sy).abs() > 0.01 {
+                self.scroll
+                    .0
+                    .borrow()
+                    .base_handle
+                    .set_offset(gpui::point(px(sx), px(new_y)));
+                self.refresh_marquee_selection(cx);
+            }
+        }
+        true
+    }
+
+    /// Finish or cancel an active marquee drag (on mouse up or focus loss).
+    pub fn end_marquee(&mut self, cx: &mut Context<Self>) {
+        if self.marquee.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Rubber-band overlay positioned inside the list/grid/column viewport.
+    pub(super) fn render_marquee_overlay(&self, top_pad: f32) -> Option<AnyElement> {
+        let m = self.marquee.as_ref().filter(|m| m.active)?;
+        let (bounds, (sx, sy)) = self.scroll_viewport()?;
+        let a = (m.anchor_content.0 + sx, m.anchor_content.1 + sy + top_pad);
+        let b = (m.current_content.0 + sx, m.current_content.1 + sy + top_pad);
+        let clip_bounds = RectF {
+            left: 0.0,
+            top: 0.0,
+            right: bounds.width(),
+            bottom: bounds.height() + top_pad,
+        };
+        let clipped = RectF::from_points(a, b).clip(clip_bounds)?;
+        Some(
+            div()
+                .absolute()
+                .left(px(clipped.left))
+                .top(px(clipped.top))
+                .w(px(clipped.width()))
+                .h(px(clipped.height()))
+                .rounded(px(2.0))
+                .bg(theme::marquee_fill())
+                .border_1()
+                .border_color(theme::marquee_border())
+                .into_any_element(),
+        )
     }
 
     /// Keep the cursor visible. The icon grid scrolls by row, not by item.
@@ -579,6 +841,7 @@ impl Pane {
         if self.view == view {
             return;
         }
+        self.marquee = None;
         self.view = view;
         self.scroll = UniformListScrollHandle::new();
         self.scroll_to_cursor();
@@ -682,15 +945,8 @@ impl Pane {
         cx.notify();
     }
 
-    /// Click on blank space: select nothing.
-    pub fn deselect_all(&mut self, cx: &mut Context<Self>) {
-        self.listing.deselect_all();
-        self.refresh_status();
-        cx.emit(PaneEvent::SelectionChanged);
-        cx.notify();
-    }
-
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.marquee = None;
         if self.filter_active {
             self.stop_filter(cx);
             return;
@@ -1297,9 +1553,12 @@ impl Pane {
             .flex_col()
             .flex_1()
             .min_h_0()
-            // Rows stop propagation of left presses, so only blank space gets here.
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                blank_entity.update(cx, |pane, cx| pane.deselect_all(cx));
+            // Rows and icon hit targets stop propagation of left presses, so only
+            // blank space reaches here and starts a rubber-band selection drag.
+            .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                let at = event.position;
+                let mods = event.modifiers;
+                blank_entity.update(cx, |pane, cx| pane.begin_marquee(at, mods, cx));
             })
             .on_mouse_down(MouseButton::Right, move |event, _, cx| {
                 let at = event.position;
@@ -1713,7 +1972,9 @@ impl Pane {
         let entity = cx.entity();
         let selected = self.listing.selected.clone();
         let cursor = self.listing.visible_cursor();
+        let marquee = self.render_marquee_overlay(4.0);
         div()
+            .relative()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
@@ -1764,6 +2025,7 @@ impl Pane {
                 .track_scroll(self.scroll.clone())
                 .h_full(),
             )
+            .children(marquee)
             .into_any_element()
     }
 
@@ -1886,11 +2148,16 @@ fn render_row(
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |event, _, cx| {
                     let shift = event.modifiers().shift;
+                    let cmd = event.modifiers().platform;
                     let double = event.click_count() >= 2;
                     click_entity.update(cx, |pane, cx| {
-                        pane.set_cursor_position(position, shift, cx);
-                        if double {
-                            pane.activate_cursor(cx);
+                        if cmd && !double {
+                            pane.toggle_selection_position(position, cx);
+                        } else {
+                            pane.set_cursor_position(position, shift, cx);
+                            if double {
+                                pane.activate_cursor(cx);
+                            }
                         }
                     });
                 })

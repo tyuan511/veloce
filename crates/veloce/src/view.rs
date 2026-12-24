@@ -15,6 +15,168 @@ pub enum ViewMode {
 pub const ICON_CELL_W: f32 = 104.0;
 pub const ICON_CELL_H: f32 = 122.0;
 pub const GRID_PADDING: f32 = 8.0;
+/// Inner inset of an icon cell's hit area so brushing empty gutter space does
+/// not accidentally select an adjacent item.
+pub const ICON_HIT_INSET_X: f32 = 6.0;
+pub const ICON_HIT_INSET_Y: f32 = 4.0;
+/// Horizontal inset of a list row's rounded bar.
+pub const LIST_ROW_INSET_X: f32 = 6.0;
+/// Minimum pointer movement before a blank-space press becomes a marquee drag.
+pub const MARQUEE_DRAG_THRESHOLD: f32 = 3.0;
+/// Maximum scroll step (px per tick) when dragging outside the viewport edge.
+const AUTO_SCROLL_MAX_STEP: f32 = 24.0;
+
+/// Axis-aligned rectangle in logical pixels (`left <= right`, `top <= bottom`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RectF {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl RectF {
+    pub fn from_points(a: (f32, f32), b: (f32, f32)) -> Self {
+        Self {
+            left: a.0.min(b.0),
+            top: a.1.min(b.1),
+            right: a.0.max(b.0),
+            bottom: a.1.max(b.1),
+        }
+    }
+
+    pub fn width(self) -> f32 {
+        (self.right - self.left).max(0.0)
+    }
+
+    pub fn height(self) -> f32 {
+        (self.bottom - self.top).max(0.0)
+    }
+
+    /// True when the two rectangles overlap with positive area.
+    pub fn intersects(self, other: Self) -> bool {
+        self.left < other.right
+            && self.right > other.left
+            && self.top < other.bottom
+            && self.bottom > other.top
+    }
+
+    /// Clip `self` to `bounds`, returning `None` if nothing remains visible.
+    pub fn clip(self, bounds: Self) -> Option<Self> {
+        let left = self.left.max(bounds.left);
+        let top = self.top.max(bounds.top);
+        let right = self.right.min(bounds.right);
+        let bottom = self.bottom.min(bounds.bottom);
+        (right > left && bottom > top).then_some(Self {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    }
+}
+
+/// Whether the pointer has moved far enough from `anchor` to begin a marquee drag.
+pub fn marquee_exceeds_threshold(
+    anchor: (f32, f32),
+    current: (f32, f32),
+    threshold: f32,
+) -> bool {
+    let dx = current.0 - anchor.0;
+    let dy = current.1 - anchor.1;
+    dx * dx + dy * dy >= threshold * threshold
+}
+
+/// Content-space hit rectangle of icon cell `position` inside a `cols`-column grid.
+pub fn icon_cell_hit_rect(position: usize, cols: usize) -> RectF {
+    let cols = cols.max(1);
+    let row = position / cols;
+    let col = position % cols;
+    let x0 = GRID_PADDING + col as f32 * ICON_CELL_W;
+    let y0 = row as f32 * ICON_CELL_H;
+    RectF {
+        left: x0 + ICON_HIT_INSET_X,
+        top: y0 + ICON_HIT_INSET_Y,
+        right: x0 + ICON_CELL_W - ICON_HIT_INSET_X,
+        bottom: y0 + ICON_CELL_H - ICON_HIT_INSET_Y,
+    }
+}
+
+/// Visible item positions in the icon grid intersecting `rect` (content space).
+pub fn marquee_hits_icons(rect: RectF, count: usize, cols: usize) -> Vec<usize> {
+    if count == 0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return Vec::new();
+    }
+    let cols = cols.max(1);
+    let total_rows = grid_rows(count, cols);
+    let first_row = ((rect.top / ICON_CELL_H).floor().max(0.0) as usize).min(total_rows);
+    let last_row = ((rect.bottom / ICON_CELL_H).ceil().max(0.0) as usize).min(total_rows);
+    let first_col =
+        (((rect.left - GRID_PADDING) / ICON_CELL_W).floor().max(0.0) as usize).min(cols);
+    let last_col = (((rect.right - GRID_PADDING) / ICON_CELL_W).ceil().max(0.0) as usize).min(cols);
+
+    let mut hits = Vec::new();
+    for row in first_row..last_row {
+        for col in first_col..last_col {
+            let pos = row * cols + col;
+            if pos >= count {
+                break;
+            }
+            if rect.intersects(icon_cell_hit_rect(pos, cols)) {
+                hits.push(pos);
+            }
+        }
+    }
+    hits
+}
+
+/// Visible item positions in a vertical list (List or active Column view)
+/// intersecting `rect` (content space).
+pub fn marquee_hits_list(
+    rect: RectF,
+    count: usize,
+    row_height: f32,
+    content_width: f32,
+) -> Vec<usize> {
+    if count == 0 || row_height <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return Vec::new();
+    }
+    let row_left = LIST_ROW_INSET_X;
+    let row_right = (content_width - LIST_ROW_INSET_X).max(row_left + 1.0);
+    if rect.right <= row_left || rect.left >= row_right {
+        return Vec::new();
+    }
+    let first = ((rect.top / row_height).floor().max(0.0) as usize).min(count);
+    let last = ((rect.bottom / row_height).ceil().max(0.0) as usize).min(count);
+    let mut hits = Vec::new();
+    for pos in first..last {
+        let row_rect = RectF {
+            left: row_left,
+            top: pos as f32 * row_height,
+            right: row_right,
+            bottom: (pos + 1) as f32 * row_height,
+        };
+        if rect.intersects(row_rect) {
+            hits.push(pos);
+        }
+    }
+    hits
+}
+
+/// Signed vertical scroll offset delta (in GPUI coordinates: positive scrolls up
+/// toward 0, negative scrolls down) when dragging past the viewport's top or bottom.
+pub fn marquee_auto_scroll_delta(pointer_vy: f32, viewport_height: f32) -> f32 {
+    if viewport_height <= 0.0 {
+        return 0.0;
+    }
+    if pointer_vy < 0.0 {
+        ((-pointer_vy) * 0.35).clamp(2.0, AUTO_SCROLL_MAX_STEP)
+    } else if pointer_vy > viewport_height {
+        -((pointer_vy - viewport_height) * 0.35).clamp(2.0, AUTO_SCROLL_MAX_STEP)
+    } else {
+        0.0
+    }
+}
 
 /// How many icon cells fit across `width` (always at least one).
 pub fn grid_columns(width: f32) -> usize {
@@ -514,5 +676,102 @@ mod tests {
             [PathBuf::from("/"), PathBuf::from("/a")]
         );
         assert_eq!(column_dirs(Path::new("/"), 3), [PathBuf::from("/")]);
+    }
+
+    #[test]
+    fn rect_normalizes_drag_in_every_direction() {
+        let r = RectF::from_points((120.0, 90.0), (20.0, 10.0));
+        assert_eq!(r.left, 20.0);
+        assert_eq!(r.top, 10.0);
+        assert_eq!(r.right, 120.0);
+        assert_eq!(r.bottom, 90.0);
+        assert_eq!(r.width(), 100.0);
+        assert_eq!(r.height(), 80.0);
+    }
+
+    #[test]
+    fn rect_clip_clamps_to_viewport_and_rejects_outside() {
+        let viewport = RectF {
+            left: 0.0,
+            top: 0.0,
+            right: 400.0,
+            bottom: 300.0,
+        };
+        let clipped = RectF::from_points((-20.0, 50.0), (100.0, 350.0))
+            .clip(viewport)
+            .unwrap();
+        assert_eq!(
+            clipped,
+            RectF {
+                left: 0.0,
+                top: 50.0,
+                right: 100.0,
+                bottom: 300.0,
+            }
+        );
+        assert!(RectF::from_points((-50.0, -50.0), (-10.0, -10.0))
+            .clip(viewport)
+            .is_none());
+        assert!(RectF::from_points((10.0, 10.0), (10.0, 80.0))
+            .clip(viewport)
+            .is_none());
+    }
+
+    #[test]
+    fn marquee_threshold_ignores_micro_jitter() {
+        assert!(!marquee_exceeds_threshold((10.0, 10.0), (11.0, 11.0), 3.0));
+        assert!(marquee_exceeds_threshold((10.0, 10.0), (13.0, 10.0), 3.0));
+        assert!(marquee_exceeds_threshold((10.0, 10.0), (10.0, 7.0), 3.0));
+    }
+
+    #[test]
+    fn icon_marquee_selects_intersected_cells_in_order() {
+        // 4 columns, 6 items (row 0: 0..4, row 1: 4..6).
+        // Drag over col 1..2 on row 0 and row 1 -> should hit 1, 2, 5.
+        let rect = RectF::from_points(
+            (GRID_PADDING + ICON_CELL_W * 1.3, 40.0),
+            (GRID_PADDING + ICON_CELL_W * 2.4, ICON_CELL_H + 50.0),
+        );
+        assert_eq!(marquee_hits_icons(rect, 6, 4), vec![1, 2, 5]);
+    }
+
+    #[test]
+    fn icon_marquee_handles_empty_negative_and_gutter_only_rects() {
+        let valid = RectF::from_points((0.0, 0.0), (200.0, 200.0));
+        assert!(marquee_hits_icons(valid, 0, 4).is_empty());
+
+        // Strictly inside left padding before cell 0's hit inset.
+        let left_margin = RectF::from_points((0.0, 0.0), (GRID_PADDING + 2.0, 200.0));
+        assert!(marquee_hits_icons(left_margin, 6, 4).is_empty());
+
+        // Dragging starting from negative coordinates still catches item 0.
+        let from_outside = RectF::from_points((-30.0, -20.0), (50.0, 50.0));
+        assert_eq!(marquee_hits_icons(from_outside, 6, 4), vec![0]);
+    }
+
+    #[test]
+    fn list_marquee_selects_rows_in_vertical_band() {
+        // 10 rows, 28px each; drag across rows 2, 3, 4.
+        let rect = RectF::from_points((40.0, 60.0), (300.0, 130.0));
+        assert_eq!(marquee_hits_list(rect, 10, 28.0, 500.0), vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn list_marquee_ignores_empty_list_and_zero_row_height() {
+        let rect = RectF::from_points((10.0, 10.0), (100.0, 100.0));
+        assert!(marquee_hits_list(rect, 0, 28.0, 500.0).is_empty());
+        assert!(marquee_hits_list(rect, 5, 0.0, 500.0).is_empty());
+        // Outside horizontal row bounds
+        let far_left = RectF::from_points((0.0, 0.0), (4.0, 100.0));
+        assert!(marquee_hits_list(far_left, 5, 28.0, 500.0).is_empty());
+    }
+
+    #[test]
+    fn auto_scroll_delta_only_fires_outside_viewport() {
+        assert_eq!(marquee_auto_scroll_delta(50.0, 400.0), 0.0);
+        assert!(marquee_auto_scroll_delta(-20.0, 400.0) > 0.0);
+        assert!(marquee_auto_scroll_delta(420.0, 400.0) < 0.0);
+        assert_eq!(marquee_auto_scroll_delta(-200.0, 400.0), AUTO_SCROLL_MAX_STEP);
+        assert_eq!(marquee_auto_scroll_delta(800.0, 400.0), -AUTO_SCROLL_MAX_STEP);
     }
 }

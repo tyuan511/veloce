@@ -21,12 +21,12 @@ use gpui::{
 mod menu_view;
 
 use veloce_store::SavedConnection;
-use vfs_core::{FsWatcher, VfsUri, WatchEvent};
+use vfs_core::{FsWatcher, ProtocolScheme, VfsUri, WatchEvent};
 
 use crate::{
     actions::*,
     clipboard::FileClipboard,
-    connections::Kind,
+    connections::{self, Kind},
     context_menu::{
         ActionItem, AppEntry, MENU_PADDING, MENU_WIDTH, MenuAction, MenuContext, MenuItem,
         MenuTarget, MoreState, OpenWith, build_menu, clamp_origin, favorite_menu, menu_height,
@@ -1857,7 +1857,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Drag a divider: the pointer's x position sets the width it controls.
+    /// Drag a divider or update a pane's rubber-band marquee selection.
     fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -1865,6 +1865,18 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let Some(divider) = self.drag else {
+            let released = event.pressed_button != Some(MouseButton::Left);
+            for pane in [self.left.clone(), self.right.clone()] {
+                if pane.read(cx).is_marquee_active() {
+                    pane.update(cx, |pane, cx| {
+                        if released {
+                            pane.end_marquee(cx);
+                        } else {
+                            pane.update_marquee(event.position, cx);
+                        }
+                    });
+                }
+            }
             return;
         };
         // A button released outside the window never reaches `on_mouse_up`.
@@ -1909,6 +1921,11 @@ impl Workspace {
             // Save once the drag ends, not on every pointer move.
             self.save_layout(cx);
             cx.notify();
+        }
+        for pane in [self.left.clone(), self.right.clone()] {
+            if pane.read(cx).is_marquee_active() {
+                pane.update(cx, |pane, cx| pane.end_marquee(cx));
+            }
         }
     }
 
@@ -2169,6 +2186,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_move_right))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_action(cx.listener(Self::on_view_icons))
             .on_action(cx.listener(Self::on_view_list))
             .on_action(cx.listener(Self::on_toggle_hidden))
@@ -2470,7 +2488,7 @@ impl Workspace {
             let pane = self.focused_pane().read(cx);
             let uri = pane.current_uri();
             let name = uri.file_name().to_string();
-            let badge = (!uri.scheme.is_local()).then(|| uri.scheme.as_str().to_uppercase());
+            let badge = remote_badge_label(&uri, &self.connections);
             (
                 if name.is_empty() {
                     "/".to_string()
@@ -2735,8 +2753,12 @@ impl Workspace {
                             .text_color(theme::text())
                             .child(title),
                     )
-                    .when_some(remote_badge, |row, scheme| {
-                        row.child(pill_badge(scheme, theme::accent_soft(), theme::accent()))
+                    .when_some(remote_badge, |row, label| {
+                        row.child(
+                            pill_badge(label, theme::accent_soft(), theme::accent())
+                                .max_w(px(180.0))
+                                .truncate(),
+                        )
                     }),
             )
             .child(search_trigger)
@@ -3262,6 +3284,23 @@ fn render_banner(message: &str) -> AnyElement {
         .into_any_element()
 }
 
+/// Label for the toolbar remote badge: the bucket name for S3 connections
+/// (falling back to `"S3"` if the connection or bucket isn't known), and the
+/// uppercase protocol scheme for other remote backends. Local URIs get none.
+fn remote_badge_label(uri: &VfsUri, connections: &[SavedConnection]) -> Option<String> {
+    if uri.scheme.is_local() {
+        return None;
+    }
+    if uri.scheme == ProtocolScheme::S3
+        && let Some(id) = uri.connection_id.as_deref()
+        && let Some(connection) = connections.iter().find(|c| remote::uri_id(c) == id)
+        && let Some(bucket) = connections::bucket(&connection.config)
+    {
+        return Some(bucket);
+    }
+    Some(uri.scheme.as_str().to_uppercase())
+}
+
 /// Build the workspace entity.
 pub fn new_workspace(persist: Persist, startup: SavedStartup, cx: &mut App) -> Entity<Workspace> {
     let _ = ui_kit::ButtonTone::Secondary;
@@ -3270,3 +3309,70 @@ pub fn new_workspace(persist: Persist, startup: SavedStartup, cx: &mut App) -> E
 
 /// Kept so the module compiles if mouse handlers are added later.
 fn _unused(_: MouseButton, _: &mut Window, _: &mut App, _: &Subscription) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn saved(id: i64, kind: &str, name: &str, config: &str) -> SavedConnection {
+        SavedConnection {
+            id,
+            kind: kind.to_string(),
+            name: name.to_string(),
+            config: config.to_string(),
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn local_uri_has_no_remote_badge() {
+        let uri = VfsUri::local("/tmp/demo");
+        assert_eq!(remote_badge_label(&uri, &[]), None);
+    }
+
+    #[test]
+    fn s3_remote_badge_uses_bucket_name_of_matching_connection() {
+        let connections = vec![
+            saved(1, "s3", "AWS", r#"{"bucket":"other-bucket"}"#),
+            saved(7, "s3", "华为云 Obs", r#"{"bucket":"matpool-assets"}"#),
+        ];
+        let root = VfsUri::remote(ProtocolScheme::S3, "7", "/");
+        let nested = VfsUri::remote(ProtocolScheme::S3, "7", "/attachments");
+        assert_eq!(
+            remote_badge_label(&root, &connections).as_deref(),
+            Some("matpool-assets")
+        );
+        assert_eq!(
+            remote_badge_label(&nested, &connections).as_deref(),
+            Some("matpool-assets")
+        );
+    }
+
+    #[test]
+    fn s3_remote_badge_falls_back_to_scheme_when_connection_or_bucket_missing() {
+        let missing_bucket = vec![saved(7, "s3", "Broken", r#"{"region":"us-east-1"}"#)];
+        let uri = VfsUri::remote(ProtocolScheme::S3, "7", "/");
+        assert_eq!(remote_badge_label(&uri, &[]).as_deref(), Some("S3"));
+        assert_eq!(
+            remote_badge_label(&uri, &missing_bucket).as_deref(),
+            Some("S3")
+        );
+    }
+
+    #[test]
+    fn non_s3_remote_badge_keeps_uppercase_scheme() {
+        let connections = vec![saved(
+            3,
+            "ssh",
+            "Prod",
+            r#"{"host":"example.com","user":"deploy"}"#,
+        )];
+        let sftp = VfsUri::remote(ProtocolScheme::Sftp, "3", "/var/log");
+        let webdav = VfsUri::remote(ProtocolScheme::WebDav, "4", "/docs");
+        assert_eq!(remote_badge_label(&sftp, &connections).as_deref(), Some("SFTP"));
+        assert_eq!(
+            remote_badge_label(&webdav, &connections).as_deref(),
+            Some("WEBDAV")
+        );
+    }
+}

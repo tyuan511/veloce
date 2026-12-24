@@ -570,6 +570,24 @@ pub fn zebra_row() -> Hsla {
     tokens().zebra_row
 }
 
+/// Finder-style neutral translucent fill for rubber-band marquee selection.
+pub fn marquee_fill() -> Hsla {
+    if is_dark() {
+        hsla(0.0, 0.0, 1.0, 0.10)
+    } else {
+        hsla(0.0, 0.0, 0.0, 0.075)
+    }
+}
+
+/// Crisp 1px hairline border for rubber-band marquee selection.
+pub fn marquee_border() -> Hsla {
+    if is_dark() {
+        hsla(0.0, 0.0, 1.0, 0.32)
+    } else {
+        hsla(0.0, 0.0, 0.0, 0.28)
+    }
+}
+
 pub fn border() -> Hsla {
     tokens().border_strong
 }

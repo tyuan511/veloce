@@ -317,6 +317,20 @@ fn is_http_url(text: &str) -> bool {
         .any(|scheme| text.len() > scheme.len() && text.starts_with(scheme))
 }
 
+/// Bucket name of a stored S3 connection, if present and non-empty.
+pub fn bucket(config: &str) -> Option<String> {
+    serde_json::from_str::<Value>(config)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("bucket")?
+                .as_str()
+                .map(str::trim)
+                .map(str::to_string)
+        })
+        .filter(|bucket| !bucket.is_empty())
+}
+
 /// One-line description of a stored connection for the list.
 pub fn summary(kind: Kind, config: &str) -> String {
     let Ok(Value::Object(map)) = serde_json::from_str::<Value>(config) else {
@@ -713,5 +727,23 @@ mod tests {
         assert_eq!(Kind::Ssh.scheme(), ProtocolScheme::Sftp);
         assert_eq!(Kind::S3.scheme(), ProtocolScheme::S3);
         assert_eq!(Kind::WebDav.scheme(), ProtocolScheme::WebDav);
+    }
+
+    #[test]
+    fn extracts_bucket_name_from_s3_config() {
+        assert_eq!(
+            bucket(r#"{"bucket":"matpool-assets","region":"cn-north-4"}"#).as_deref(),
+            Some("matpool-assets")
+        );
+        assert_eq!(bucket(r#"{"bucket":"  trimmed  "}"#).as_deref(), Some("trimmed"));
+    }
+
+    #[test]
+    fn missing_empty_or_invalid_config_returns_no_bucket() {
+        assert_eq!(bucket(r#"{"bucket":""}"#), None);
+        assert_eq!(bucket(r#"{"bucket":"   "}"#), None);
+        assert_eq!(bucket(r#"{"region":"us-east-1"}"#), None);
+        assert_eq!(bucket(r#"{"bucket":123}"#), None);
+        assert_eq!(bucket("not json"), None);
     }
 }

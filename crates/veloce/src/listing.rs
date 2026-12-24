@@ -32,6 +32,18 @@ pub struct Listing {
     pub show_hidden: bool,
 }
 
+/// How a rubber-band marquee combines with the selection that existed before
+/// the drag began (matches macOS Finder modifier semantics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarqueeMode {
+    /// Plain drag: replace the selection with the items inside the rectangle.
+    Replace,
+    /// Shift-drag: add the items inside the rectangle to the prior selection.
+    Add,
+    /// Command-drag: XOR-toggle items inside the rectangle against the prior selection.
+    Toggle,
+}
+
 /// Unix convention, which Finder follows: a leading dot hides an entry.
 pub fn is_hidden(name: &str) -> bool {
     name.starts_with('.')
@@ -150,6 +162,108 @@ impl Listing {
         } else {
             self.selected.clear();
             self.selected.push(index);
+        }
+    }
+
+    /// Toggle a single visible row in the selection (Finder's ⌘-click).
+    pub fn toggle_position(&mut self, position: usize) {
+        let Some(&index) = self.visible.get(position) else {
+            return;
+        };
+        if let Some(at) = self.selected.iter().position(|&selected| selected == index) {
+            self.selected.remove(at);
+            if self.selected.is_empty() {
+                self.cursor_hidden = true;
+            } else {
+                self.cursor_hidden = false;
+                if self.cursor == position
+                    && let Some(first_vis) = self
+                        .visible
+                        .iter()
+                        .position(|entry_idx| self.selected.contains(entry_idx))
+                {
+                    self.cursor = first_vis;
+                }
+            }
+        } else {
+            self.cursor_hidden = false;
+            self.cursor = position;
+            self.selected.push(index);
+            self.selected.sort_unstable();
+        }
+    }
+
+    /// Apply a live marquee drag whose rectangle currently hits `hit_positions`
+    /// (indices into `visible`), combined with `base_selected` (entry indices
+    /// captured when the drag began).
+    pub fn apply_marquee(
+        &mut self,
+        hit_positions: &[usize],
+        base_selected: &[usize],
+        mode: MarqueeMode,
+    ) {
+        let mut hit_indices: Vec<usize> = hit_positions
+            .iter()
+            .filter_map(|&pos| self.visible.get(pos).copied())
+            .collect();
+        hit_indices.sort_unstable();
+        hit_indices.dedup();
+
+        let mut next: Vec<usize> = match mode {
+            MarqueeMode::Replace => hit_indices,
+            MarqueeMode::Add => {
+                let mut merged: Vec<usize> = base_selected
+                    .iter()
+                    .copied()
+                    .filter(|idx| *idx < self.entries.len())
+                    .collect();
+                merged.extend(hit_indices);
+                merged.sort_unstable();
+                merged.dedup();
+                merged
+            }
+            MarqueeMode::Toggle => {
+                let mut toggled: Vec<usize> = base_selected
+                    .iter()
+                    .copied()
+                    .filter(|idx| *idx < self.entries.len() && !hit_indices.contains(idx))
+                    .collect();
+                for idx in hit_indices {
+                    if !base_selected.contains(&idx) {
+                        toggled.push(idx);
+                    }
+                }
+                toggled.sort_unstable();
+                toggled.dedup();
+                toggled
+            }
+        };
+        next.retain(|idx| self.visible.contains(idx));
+        self.selected = next;
+
+        if self.selected.is_empty() {
+            self.cursor_hidden = true;
+        } else {
+            self.cursor_hidden = false;
+            // Anchor the cursor on the last newly-hit item that is selected, or
+            // fall back to the first selected visible item.
+            let focus_pos = hit_positions
+                .iter()
+                .rev()
+                .copied()
+                .find(|&pos| {
+                    self.visible
+                        .get(pos)
+                        .is_some_and(|idx| self.selected.contains(idx))
+                })
+                .or_else(|| {
+                    self.visible
+                        .iter()
+                        .position(|idx| self.selected.contains(idx))
+                });
+            if let Some(pos) = focus_pos {
+                self.cursor = pos;
+            }
         }
     }
 
@@ -784,6 +898,64 @@ mod tests {
         listing.move_cursor(1, false);
         assert_eq!(listing.visible_cursor(), Some(2));
         assert_eq!(listing.selection_or_cursor().len(), 1);
+    }
+
+    #[test]
+    fn marquee_replace_selects_only_hit_items_and_hides_cursor_when_empty() {
+        let mut listing = listing();
+        listing.set_cursor(0, false);
+
+        listing.apply_marquee(&[1, 3], &[0], MarqueeMode::Replace);
+        assert_eq!(listing.selected, vec![1, 3]);
+        assert_eq!(listing.visible_cursor(), Some(3));
+
+        listing.apply_marquee(&[], &[0], MarqueeMode::Replace);
+        assert!(listing.selected.is_empty());
+        assert_eq!(listing.visible_cursor(), None);
+    }
+
+    #[test]
+    fn marquee_add_and_toggle_combine_with_base_selection() {
+        let mut listing = listing();
+        // Base selection: items 0 and 1.
+        let base = vec![0, 1];
+
+        listing.apply_marquee(&[1, 2], &base, MarqueeMode::Add);
+        assert_eq!(listing.selected, vec![0, 1, 2]);
+
+        // Toggle XORs 1 out and adds 2 in -> [0, 2].
+        listing.apply_marquee(&[1, 2], &base, MarqueeMode::Toggle);
+        assert_eq!(listing.selected, vec![0, 2]);
+        assert_eq!(listing.visible_cursor(), Some(2));
+
+        // Toggling every base item off leaves nothing selected.
+        listing.apply_marquee(&[0, 1], &base, MarqueeMode::Toggle);
+        assert!(listing.selected.is_empty());
+        assert_eq!(listing.visible_cursor(), None);
+    }
+
+    #[test]
+    fn marquee_ignores_out_of_bounds_positions() {
+        let mut listing = listing();
+        listing.apply_marquee(&[2, 99, 2], &[], MarqueeMode::Replace);
+        assert_eq!(listing.selected, vec![2]);
+    }
+
+    #[test]
+    fn toggle_position_adds_and_removes_items_like_command_click() {
+        let mut listing = listing();
+        listing.set_cursor(0, false);
+        listing.toggle_position(2);
+        assert_eq!(listing.selected, vec![0, 2]);
+        assert_eq!(listing.visible_cursor(), Some(2));
+
+        listing.toggle_position(2);
+        assert_eq!(listing.selected, vec![0]);
+        assert_eq!(listing.visible_cursor(), Some(0));
+
+        listing.toggle_position(0);
+        assert!(listing.selected.is_empty());
+        assert_eq!(listing.visible_cursor(), None);
     }
 
     #[test]
