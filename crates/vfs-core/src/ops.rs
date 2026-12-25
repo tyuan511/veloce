@@ -247,8 +247,11 @@ impl TaskRecord {
                     .as_secs_f64()
             })
             .unwrap_or(0.0);
-        let speed_bps =
-            (elapsed_secs > 0.0 && done_bytes > 0).then(|| done_bytes as f64 / elapsed_secs);
+        let speed_bps = if elapsed_secs > 0.0 && done_bytes > 0 {
+            Some(done_bytes as f64 / elapsed_secs)
+        } else {
+            None
+        };
         TaskSnapshot {
             id: self.id,
             kind: self.kind,
