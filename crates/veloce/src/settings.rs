@@ -95,22 +95,30 @@ pub enum OnConflict {
     KeepBoth,
     Skip,
     Replace,
+    /// Pause and ask the user with a side-by-side comparison modal.
+    Ask,
 }
 
 impl OnConflict {
-    pub const ALL: [OnConflict; 3] = [OnConflict::KeepBoth, OnConflict::Skip, OnConflict::Replace];
+    pub const ALL: [OnConflict; 4] = [
+        OnConflict::KeepBoth,
+        OnConflict::Skip,
+        OnConflict::Replace,
+        OnConflict::Ask,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             OnConflict::KeepBoth => tr("Keep both"),
             OnConflict::Skip => tr("Skip"),
             OnConflict::Replace => tr("Replace"),
+            OnConflict::Ask => tr("Ask every time"),
         }
     }
 
     pub fn policy(self) -> ConflictPolicy {
         match self {
-            OnConflict::KeepBoth => ConflictPolicy::Rename,
+            OnConflict::KeepBoth | OnConflict::Ask => ConflictPolicy::Rename,
             OnConflict::Skip => ConflictPolicy::Skip,
             OnConflict::Replace => ConflictPolicy::Overwrite,
         }
@@ -121,6 +129,7 @@ impl OnConflict {
             OnConflict::KeepBoth => "keep_both",
             OnConflict::Skip => "skip",
             OnConflict::Replace => "replace",
+            OnConflict::Ask => "ask",
         }
     }
 
@@ -191,6 +200,36 @@ impl UpdateMirrorPref {
     }
 }
 
+/// Keyboard interaction style: Vim-first single-key navigation vs. Finder-style
+/// type-ahead letter jumping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeymapPreset {
+    Vim,
+    Finder,
+}
+
+impl KeymapPreset {
+    pub const ALL: [KeymapPreset; 2] = [KeymapPreset::Vim, KeymapPreset::Finder];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            KeymapPreset::Vim => tr("Vim (j/k/h/l)"),
+            KeymapPreset::Finder => tr("Finder (type-ahead)"),
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            KeymapPreset::Vim => "vim",
+            KeymapPreset::Finder => "finder",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.key() == value)
+    }
+}
+
 /// Default window opacity when macOS Liquid Glass vibrancy is enabled.
 pub const DEFAULT_WINDOW_OPACITY: u8 = 86;
 
@@ -226,6 +265,8 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     /// Preferred update download routing (auto mirrors vs direct GitHub).
     pub update_mirror: UpdateMirrorPref,
+    /// Keyboard interaction preset (Vim single-key flow vs Finder type-ahead).
+    pub keymap_preset: KeymapPreset,
     /// Customised key bindings; anything absent keeps its default.
     pub shortcuts: Overrides,
 }
@@ -252,6 +293,7 @@ impl Default for AppSettings {
             search_respects_gitignore: true,
             auto_check_updates: true,
             update_mirror: UpdateMirrorPref::Auto,
+            keymap_preset: KeymapPreset::Vim,
             shortcuts: Overrides::new(),
         }
     }
@@ -276,6 +318,7 @@ const K_SEARCH_HIDDEN: &str = "app.search_hidden";
 const K_SEARCH_GIT: &str = "app.search_gitignore";
 const K_AUTO_UPDATE: &str = "app.auto_check_updates";
 const K_UPDATE_MIRROR: &str = "app.update_mirror";
+const K_KEYMAP_PRESET: &str = "app.keymap_preset";
 const K_KEYS: &str = "app.shortcuts";
 
 fn parse_bool(value: &str) -> Option<bool> {
@@ -355,6 +398,9 @@ impl AppSettings {
             update_mirror: text(K_UPDATE_MIRROR)
                 .and_then(|v| UpdateMirrorPref::parse(&v))
                 .unwrap_or(defaults.update_mirror),
+            keymap_preset: text(K_KEYMAP_PRESET)
+                .and_then(|v| KeymapPreset::parse(&v))
+                .unwrap_or(defaults.keymap_preset),
             shortcuts: text(K_KEYS).map(|v| keymap::parse(&v)).unwrap_or_default(),
         }
     }
@@ -381,6 +427,7 @@ impl AppSettings {
             (K_SEARCH_GIT, flag(self.search_respects_gitignore)),
             (K_AUTO_UPDATE, flag(self.auto_check_updates)),
             (K_UPDATE_MIRROR, self.update_mirror.key().to_string()),
+            (K_KEYMAP_PRESET, self.keymap_preset.key().to_string()),
             (K_KEYS, keymap::serialize(&self.shortcuts)),
         ]
     }
@@ -460,6 +507,7 @@ mod tests {
             search_respects_gitignore: false,
             auto_check_updates: false,
             update_mirror: UpdateMirrorPref::Direct,
+            keymap_preset: KeymapPreset::Finder,
             shortcuts: Overrides::new(),
         };
         let entries = settings.entries();
@@ -498,7 +546,7 @@ mod tests {
         keys.sort();
         keys.dedup();
         assert_eq!(keys.len(), before, "duplicate key");
-        assert_eq!(before, 20);
+        assert_eq!(before, 21);
     }
 
     #[test]
@@ -596,6 +644,9 @@ mod tests {
         for startup in Startup::ALL {
             assert_eq!(Startup::parse(startup.key()), Some(startup));
         }
+        for preset in KeymapPreset::ALL {
+            assert_eq!(KeymapPreset::parse(preset.key()), Some(preset));
+        }
     }
 
     #[test]
@@ -604,5 +655,6 @@ mod tests {
         assert!(Density::ALL.iter().all(|c| !c.label().is_empty()));
         assert!(OnConflict::ALL.iter().all(|c| !c.label().is_empty()));
         assert!(Startup::ALL.iter().all(|c| !c.label().is_empty()));
+        assert!(KeymapPreset::ALL.iter().all(|c| !c.label().is_empty()));
     }
 }

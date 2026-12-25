@@ -53,11 +53,18 @@ pub struct Command {
 pub enum CommandId {
     NewFolder,
     NewTab,
+    NewWindow,
     TogglePreview,
+    NativeQuickLook,
     ToggleTasks,
     CopyToOtherPane,
     MoveToOtherPane,
     TrashSelection,
+    Undo,
+    MultiRename,
+    CompareSync,
+    CalculateDirSizes,
+    OpenInEditor,
     Refresh,
     CycleSort,
     TogglePane,
@@ -76,9 +83,19 @@ pub const COMMANDS: &[Command] = &[
         id: CommandId::NewTab,
     },
     Command {
+        label: "New Window",
+        hint: "⌘N",
+        id: CommandId::NewWindow,
+    },
+    Command {
         label: "Toggle Preview",
         hint: "Space",
         id: CommandId::TogglePreview,
+    },
+    Command {
+        label: "Native Quick Look",
+        hint: "⇧Space",
+        id: CommandId::NativeQuickLook,
     },
     Command {
         label: "Toggle Task Panel",
@@ -99,6 +116,31 @@ pub const COMMANDS: &[Command] = &[
         label: "Move Selection to Trash",
         hint: "⌘⌫",
         id: CommandId::TrashSelection,
+    },
+    Command {
+        label: "Undo",
+        hint: "⌘Z",
+        id: CommandId::Undo,
+    },
+    Command {
+        label: "Batch Rename…",
+        hint: "⇧F2",
+        id: CommandId::MultiRename,
+    },
+    Command {
+        label: "Compare & Sync Panes…",
+        hint: "⌘⇧D",
+        id: CommandId::CompareSync,
+    },
+    Command {
+        label: "Calculate Folder Sizes",
+        hint: "⌥⌘S",
+        id: CommandId::CalculateDirSizes,
+    },
+    Command {
+        label: "Open in Editor",
+        hint: "⌘⇧E",
+        id: CommandId::OpenInEditor,
     },
     Command {
         label: "Refresh",

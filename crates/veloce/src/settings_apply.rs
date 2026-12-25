@@ -32,16 +32,39 @@ pub fn sync_all_window_surfaces(cx: &mut App, settings: &AppSettings) {
 /// The macOS menu bar. Rebuilt when the language changes, since its labels are
 /// fixed text handed to the OS rather than something we render each frame.
 pub fn install_menus(cx: &mut App) {
-    cx.set_menus(vec![gpui::Menu {
-        name: "Veloce".into(),
-        items: vec![
-            gpui::MenuItem::action(tr("Check for Updates…"), crate::actions::CheckForUpdates),
-            gpui::MenuItem::separator(),
-            gpui::MenuItem::action(tr("Settings…"), crate::actions::OpenSettings),
-            gpui::MenuItem::separator(),
-            gpui::MenuItem::action(tr("Quit Veloce"), crate::actions::Quit),
-        ],
-    }]);
+    cx.set_menus(vec![
+        gpui::Menu {
+            name: "Veloce".into(),
+            items: vec![
+                gpui::MenuItem::action(tr("Check for Updates…"), crate::actions::CheckForUpdates),
+                gpui::MenuItem::separator(),
+                gpui::MenuItem::action(tr("Settings…"), crate::actions::OpenSettings),
+                gpui::MenuItem::separator(),
+                gpui::MenuItem::action(tr("Quit Veloce"), crate::actions::Quit),
+            ],
+        },
+        gpui::Menu {
+            name: tr("File").into(),
+            items: vec![
+                gpui::MenuItem::action(tr("New Window"), crate::actions::NewWindow),
+                gpui::MenuItem::action(tr("New Tab"), crate::actions::NewTab),
+                gpui::MenuItem::action(tr("New folder"), crate::actions::NewFolder),
+                gpui::MenuItem::separator(),
+                gpui::MenuItem::action(tr("Close Tab"), crate::actions::CloseTab),
+            ],
+        },
+        gpui::Menu {
+            name: tr("Edit").into(),
+            items: vec![
+                gpui::MenuItem::action(tr("Undo"), crate::actions::UndoAction),
+                gpui::MenuItem::separator(),
+                gpui::MenuItem::action(tr("Cut"), crate::actions::CutItems),
+                gpui::MenuItem::action(tr("Copy"), crate::actions::CopyItems),
+                gpui::MenuItem::action(tr("Paste"), crate::actions::PasteItems),
+                gpui::MenuItem::action(tr("Select All"), crate::actions::SelectAll),
+            ],
+        },
+    ]);
 }
 
 /// Install the settings loaded at start-up as the global value.
@@ -59,8 +82,8 @@ pub fn commit(cx: &mut App, change: impl FnOnce(&mut AppSettings)) {
         return;
     }
     apply_visuals(&after);
-    if after.shortcuts != before.shortcuts {
-        crate::actions::install_keymap(cx, &after.shortcuts);
+    if after.shortcuts != before.shortcuts || after.keymap_preset != before.keymap_preset {
+        crate::actions::install_keymap(cx, &after.shortcuts, after.keymap_preset);
     }
     if let Some(persist) = cx.try_global::<Persist>().cloned() {
         persist.set_defaults(after.default_view, after.default_sort);

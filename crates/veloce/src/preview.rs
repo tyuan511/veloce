@@ -647,6 +647,13 @@ pub struct PreviewView {
     pub width: f32,
     /// Shared by the text/code/hex bodies: only one is on screen at a time.
     h_scroll: ScrollHandle,
+    /// In-preview search bar (`⌘F` / search button).
+    find_open: bool,
+    find_input: gpui::Entity<crate::text_input::TextInput>,
+    /// Live log tail-follow mode (polls the tail of the file every second).
+    follow: bool,
+    follow_gen: u64,
+    _subs: Vec<gpui::Subscription>,
 }
 
 /// What the inspector asks of the workspace.
@@ -656,6 +663,8 @@ pub enum PreviewEvent {
     Open,
     /// Show the application list below this point.
     OpenWith(gpui::Point<gpui::Pixels>),
+    /// Open the selected entry in macOS native Quick Look (`⇧Space`).
+    NativeQuickLook,
 }
 
 impl gpui::EventEmitter<PreviewEvent> for PreviewView {}
@@ -672,20 +681,149 @@ impl PreviewView {
         registry: Arc<RwLock<ProviderRegistry>>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let find_input = cx.new(|cx| crate::text_input::TextInput::new(tr("Find in preview…"), cx));
+        let sub = cx.subscribe(&find_input, |view, _, event: &crate::text_input::TextInputEvent, cx| {
+            match event {
+                crate::text_input::TextInputEvent::Change(_) => cx.notify(),
+                crate::text_input::TextInputEvent::Cancel => {
+                    view.find_open = false;
+                    cx.notify();
+                }
+                crate::text_input::TextInputEvent::Submit(_) => {}
+            }
+        });
         Self {
             preview: Preview::new(store, registry),
             focus_handle: cx.focus_handle(),
             entry: None,
             width: 340.0,
             h_scroll: ScrollHandle::new(),
+            find_open: false,
+            find_input,
+            follow: false,
+            follow_gen: 0,
+            _subs: vec![sub],
         }
     }
 
     /// Show `entry`, reloading only when it changed.
     pub fn show(&mut self, entry: Option<FileEntry>, cx: &mut Context<Self>) {
+        let changed = self.entry.as_ref().map(|e| &e.uri) != entry.as_ref().map(|e| &e.uri);
+        if changed {
+            self.follow = false;
+            self.follow_gen = self.follow_gen.wrapping_add(1);
+        }
         self.entry = entry.clone();
         self.preview.load(entry.as_ref(), cx);
     }
+
+    pub fn toggle_find(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        use gpui::Focusable as _;
+        self.find_open = !self.find_open;
+        if self.find_open {
+            let handle = self.find_input.read(cx).focus_handle(cx);
+            window.focus(&handle);
+        }
+        cx.notify();
+    }
+
+    /// Toggle live log tail-follow mode for text/code files (works for both
+    /// local logs and remote SFTP/S3/WebDAV logs via ranged tail reads).
+    pub fn toggle_follow(&mut self, cx: &mut Context<Self>) {
+        self.follow = !self.follow;
+        self.follow_gen = self.follow_gen.wrapping_add(1);
+        if !self.follow {
+            cx.notify();
+            return;
+        }
+        let Some(entry) = self.entry.clone() else {
+            self.follow = false;
+            return;
+        };
+        let gen_id = self.follow_gen;
+        let registry = self.preview.registry.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let uri = entry.uri.clone();
+                let reg = registry.clone();
+                let tail_lines = cx
+                    .background_executor()
+                    .spawn(async move { read_tail_lines(&reg, &uri).await })
+                    .await;
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        if !view.follow || view.follow_gen != gen_id {
+                            return false;
+                        }
+                        if let Ok((lines, truncated)) = tail_lines {
+                            view.preview.content = PreviewContent::Text { lines, truncated };
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+/// Read the last 64 KiB of `uri` for live Tail Follow mode.
+async fn read_tail_lines(
+    registry: &Arc<RwLock<ProviderRegistry>>,
+    uri: &vfs_core::VfsUri,
+) -> Result<(Vec<String>, bool), String> {
+    use futures::StreamExt as _;
+    let provider = registry
+        .read()
+        .map_err(|_| "registry poisoned".to_string())?
+        .for_uri(uri)
+        .map_err(|e| e.to_string())?;
+    let meta = provider.stat(uri).await.map_err(|e| e.to_string())?;
+    let window = 64 * 1024u64;
+    let offset = meta.size.saturating_sub(window);
+    let mut stream = provider
+        .read_stream(uri, offset, Some(window))
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        bytes.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<String> = text.lines().map(|l| l.replace('\t', "    ")).collect();
+    // Drop a partial leading line when reading from mid-file.
+    if offset > 0 && lines.len() > 1 {
+        lines.remove(0);
+    }
+    Ok((lines, offset > 0))
+}
+
+/// Filter plain text lines case-insensitively by `query`, returning matching
+/// `(1-based line number, line text)` pairs.
+pub fn filter_preview_lines(lines: &[String], query: &str) -> Vec<(usize, String)> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (i + 1, l.clone()))
+            .collect();
+    }
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.to_lowercase().contains(&needle))
+        .map(|(i, line)| (i + 1, line.clone()))
+        .collect()
 }
 
 impl gpui::Render for PreviewView {
@@ -694,34 +832,96 @@ impl gpui::Render for PreviewView {
         _window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> impl gpui::IntoElement {
-        render_preview(
-            &self.preview,
+        let find_query = if self.find_open {
+            self.find_input.read(cx).content().to_string()
+        } else {
+            String::new()
+        };
+        let is_textual = matches!(
+            self.preview.content,
+            PreviewContent::Text { .. } | PreviewContent::Code { .. }
+        );
+        let header = render_header(
             self.entry.as_ref(),
-            self.width,
-            &self.h_scroll,
+            is_textual,
+            self.find_open,
+            self.follow,
             cx,
-        )
-        .into_any_element()
+        );
+        let find_bar = (self.find_open && is_textual).then(|| {
+            let input = self.find_input.clone();
+            div()
+                .px(px(12.0))
+                .py(px(6.0))
+                .border_b_1()
+                .border_color(theme::hairline())
+                .child(
+                    div()
+                        .h(px(26.0))
+                        .px(px(9.0))
+                        .rounded_full()
+                        .bg(theme::glass_capsule_bg())
+                        .border_1()
+                        .border_color(theme::accent())
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            svg()
+                                .path(icons::SEARCH)
+                                .w(px(11.5))
+                                .h(px(11.5))
+                                .text_color(theme::accent()),
+                        )
+                        .child(div().flex_1().min_w_0().child(input)),
+                )
+        });
+        let body = render_preview_body(&self.preview, &self.h_scroll, &find_query);
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(header)
+            .children(find_bar)
+            .child(body)
+            .into_any_element()
     }
 }
 
-/// Render the preview panel. Called by `PreviewView::render` and directly by tests.
-pub fn render_preview(
+fn render_preview_body(
     preview: &Preview,
-    entry: Option<&FileEntry>,
-    width: f32,
     h_scroll: &ScrollHandle,
-    cx: &mut Context<PreviewView>,
+    find_query: &str,
 ) -> AnyElement {
-    let header = render_header(entry, cx);
-    let body = match &preview.content {
+    let trimmed = find_query.trim();
+    match &preview.content {
         PreviewContent::Empty => empty_state(),
         PreviewContent::Loading { name } => loading_state(name),
         PreviewContent::Text { lines, truncated } => {
-            with_hbar(text_state(lines, *truncated, h_scroll), h_scroll)
+            if !trimmed.is_empty() {
+                let matched: Vec<String> = filter_preview_lines(lines, trimmed)
+                    .into_iter()
+                    .map(|(n, l)| format!("{n:>4} │ {l}"))
+                    .collect();
+                with_hbar(text_state(&matched, false, h_scroll), h_scroll)
+            } else {
+                with_hbar(text_state(lines, *truncated, h_scroll), h_scroll)
+            }
         }
         PreviewContent::Code { lines, truncated } => {
-            with_hbar(views::code_state(lines, *truncated, h_scroll), h_scroll)
+            if !trimmed.is_empty() {
+                let plain: Vec<String> = lines
+                    .iter()
+                    .map(|line| line.iter().map(|r| r.text.as_str()).collect::<String>())
+                    .collect();
+                let matched: Vec<String> = filter_preview_lines(&plain, trimmed)
+                    .into_iter()
+                    .map(|(n, l)| format!("{n:>4} │ {l}"))
+                    .collect();
+                with_hbar(text_state(&matched, false, h_scroll), h_scroll)
+            } else {
+                with_hbar(views::code_state(lines, *truncated, h_scroll), h_scroll)
+            }
         }
         PreviewContent::Markdown { blocks, truncated } => views::markdown_state(blocks, *truncated),
         PreviewContent::Table { rows, truncated } => views::table_state(rows, *truncated),
@@ -733,22 +933,19 @@ pub fn render_preview(
         PreviewContent::Archive { entries, truncated } => archive_state(entries, *truncated),
         PreviewContent::Directory { children, names } => directory_state(*children, names),
         PreviewContent::Error { message } => error_state(message),
-    };
-
-    let _ = width;
-    div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .child(header)
-        .child(body)
-        .into_any_element()
+    }
 }
 
 /// The inspector's header: a large icon in a rounded glass tile with the name
-/// and "kind · size", a native glass split Open button, and a quiet inset card
-/// of dates and permissions.
-fn render_header(entry: Option<&FileEntry>, cx: &mut Context<PreviewView>) -> AnyElement {
+/// and "kind · size", a native glass split Open button, Quick Look / Find /
+/// Follow controls, and a quiet inset card of dates and permissions.
+fn render_header(
+    entry: Option<&FileEntry>,
+    is_textual: bool,
+    find_open: bool,
+    follow: bool,
+    cx: &mut Context<PreviewView>,
+) -> AnyElement {
     let Some(entry) = entry else {
         return div().into_any_element();
     };
@@ -814,6 +1011,135 @@ fn render_header(entry: Option<&FileEntry>, cx: &mut Context<PreviewView>) -> An
                         ),
                 )
                 .child(open_button(cx)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .flex_wrap()
+                .when(!entry.is_dir(), |this| {
+                    this.child(
+                        div()
+                            .id("inspector-native-ql")
+                            .h(px(23.0))
+                            .px(px(8.0))
+                            .rounded_full()
+                            .bg(theme::glass_capsule_bg())
+                            .border_1()
+                            .border_color(theme::glass_rim())
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .text_color(theme::text_muted())
+                            .hover(|h| h.bg(theme::glass_hover_pill()).text_color(theme::text()))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(PreviewEvent::NativeQuickLook);
+                            }))
+                            .child(
+                                svg()
+                                    .path(icons::EYE)
+                                    .w(px(11.0))
+                                    .h(px(11.0))
+                                    .text_color(theme::text_muted()),
+                            )
+                            .child(tr("Quick Look")),
+                    )
+                })
+                .when(is_textual, |this| {
+                    this.child(
+                        div()
+                            .id("inspector-find")
+                            .h(px(23.0))
+                            .px(px(8.0))
+                            .rounded_full()
+                            .bg(if find_open {
+                                theme::accent_soft()
+                            } else {
+                                theme::glass_capsule_bg()
+                            })
+                            .border_1()
+                            .border_color(if find_open {
+                                theme::accent()
+                            } else {
+                                theme::glass_rim()
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .text_color(if find_open {
+                                theme::accent()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .hover(|h| h.bg(theme::glass_hover_pill()))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.toggle_find(window, cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path(icons::SEARCH)
+                                    .w(px(11.0))
+                                    .h(px(11.0))
+                                    .text_color(if find_open {
+                                        theme::accent()
+                                    } else {
+                                        theme::text_muted()
+                                    }),
+                            )
+                            .child(tr("Find")),
+                    )
+                    .child(
+                        div()
+                            .id("inspector-follow")
+                            .h(px(23.0))
+                            .px(px(8.0))
+                            .rounded_full()
+                            .bg(if follow {
+                                theme::accent_soft()
+                            } else {
+                                theme::glass_capsule_bg()
+                            })
+                            .border_1()
+                            .border_color(if follow {
+                                theme::accent()
+                            } else {
+                                theme::glass_rim()
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .text_color(if follow {
+                                theme::accent()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .hover(|h| h.bg(theme::glass_hover_pill()))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.toggle_follow(cx);
+                            }))
+                            .when(follow, |d| {
+                                d.child(
+                                    div()
+                                        .size(px(6.0))
+                                        .rounded_full()
+                                        .bg(theme::green()),
+                                )
+                            })
+                            .child(if follow {
+                                tr("Following")
+                            } else {
+                                tr("Tail Follow")
+                            }),
+                    )
+                }),
         )
         .when(!facts.is_empty(), |this| {
             this.child(
@@ -1292,6 +1618,24 @@ mod tests {
         );
         entry.size = metadata.len();
         entry
+    }
+
+    #[test]
+    fn filters_preview_lines_case_insensitively_with_line_numbers() {
+        let lines = vec![
+            "INFO server started".to_string(),
+            "ERROR connection reset".to_string(),
+            "debug error code 0".to_string(),
+        ];
+        assert_eq!(filter_preview_lines(&lines, "").len(), 3);
+        assert_eq!(
+            filter_preview_lines(&lines, "ERROR"),
+            vec![
+                (2, "ERROR connection reset".to_string()),
+                (3, "debug error code 0".to_string()),
+            ]
+        );
+        assert!(filter_preview_lines(&lines, "missing").is_empty());
     }
 
     #[test]

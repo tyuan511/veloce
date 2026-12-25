@@ -71,11 +71,20 @@ impl Pane {
                                         thumb: pane.thumbnail_for(&entry, cx),
                                         app_icon: pane.app_icon_for(&entry, cx),
                                     };
+                                    let drag_payload = pane
+                                        .drag_payload_for(position)
+                                        .unwrap_or_else(|| {
+                                            crate::drag::DragPayload::new(
+                                                vec![entry.uri.clone()],
+                                                entry.is_dir(),
+                                            )
+                                        });
                                     line = line.child(render_cell(
                                         pane.side.index(),
                                         position,
                                         &entry,
                                         look,
+                                        drag_payload,
                                         entity.clone(),
                                     ));
                                 }
@@ -249,11 +258,7 @@ impl Pane {
 
     /// Whether `entry` is waiting to be moved by a Paste.
     pub(super) fn is_cut(&self, entry: &FileEntry) -> bool {
-        !self.cut_paths.is_empty()
-            && entry
-                .uri
-                .as_local_path()
-                .is_some_and(|path| self.cut_paths.contains(&path))
+        !self.cut_uris.is_empty() && self.cut_uris.contains(&entry.uri)
     }
 
     // ---- columns ----------------------------------------------------------
@@ -417,12 +422,21 @@ impl Pane {
                                 let click = entity.clone();
                                 let right = entity.clone();
                                 let dimmed = pane.is_cut(&entry);
+                                let drag_payload = pane
+                                    .drag_payload_for(position)
+                                    .unwrap_or_else(|| {
+                                        crate::drag::DragPayload::new(
+                                            vec![entry.uri.clone()],
+                                            entry.is_dir(),
+                                        )
+                                    });
                                 Some(render_column_row(
                                     format!("pane{side}-activecol-{position}"),
                                     &entry,
                                     background,
                                     on_accent,
                                     dimmed,
+                                    Some((drag_payload, entity.clone())),
                                     move |event: &ClickEvent, _, cx| {
                                         let shift = event.modifiers().shift;
                                         let cmd = event.modifiers().platform;
@@ -522,6 +536,7 @@ impl Pane {
                                 is_through.then(theme::bg_selected_inactive),
                                 false,
                                 pane.is_cut(&entry),
+                                None,
                                 move |event: &ClickEvent, _, cx| {
                                     let double = event.click_count() >= 2;
                                     entity.update(cx, |pane, cx| {
@@ -621,6 +636,7 @@ fn render_cell(
     position: usize,
     entry: &FileEntry,
     look: CellLook,
+    drag_payload: crate::drag::DragPayload,
     entity: Entity<Pane>,
 ) -> AnyElement {
     let CellLook {
@@ -711,6 +727,54 @@ fn render_cell(
                     150.0,
                 )),
         );
+    let mut interactive = attach_pointer(target, position, entity.clone()).on_drag(
+        drag_payload,
+        |payload, _, _, cx| cx.new(|_| crate::drag::DragBadge::new(payload.clone())),
+    );
+    if entry.is_dir() && !super::is_app(entry) {
+        let drop_uri = entry.uri.clone();
+        let ext_uri = entry.uri.clone();
+        let spring_uri = entry.uri.clone();
+        let drop_entity = entity.clone();
+        let ext_entity = entity.clone();
+        let spring_entity = entity;
+        interactive = interactive
+            .drag_over::<crate::drag::DragPayload>(|style, _, _, _| {
+                style
+                    .rounded(px(10.0))
+                    .bg(theme::accent_soft())
+                    .border_1()
+                    .border_color(theme::accent())
+            })
+            .drag_over::<gpui::ExternalPaths>(|style, _, _, _| {
+                style
+                    .rounded(px(10.0))
+                    .bg(theme::accent_soft())
+                    .border_1()
+                    .border_color(theme::accent())
+            })
+            .on_drag_move::<crate::drag::DragPayload>(move |event, _, cx| {
+                if event.bounds.contains(&event.event.position) {
+                    let uri = spring_uri.clone();
+                    spring_entity.update(cx, |pane, cx| pane.schedule_spring_folder(uri, cx));
+                }
+            })
+            .on_drop(move |payload: &crate::drag::DragPayload, window, cx| {
+                cx.stop_propagation();
+                let alt = window.modifiers().alt;
+                let dir = drop_uri.clone();
+                drop_entity.update(cx, |pane, cx| {
+                    pane.apply_drop(&payload.uris, &dir, alt, cx);
+                });
+            })
+            .on_drop(move |external: &gpui::ExternalPaths, _, cx| {
+                cx.stop_propagation();
+                let dir = ext_uri.clone();
+                ext_entity.update(cx, |pane, cx| {
+                    pane.apply_external_drop(external.paths(), &dir, cx);
+                });
+            });
+    }
     div()
         .flex()
         .flex_col()
@@ -720,17 +784,19 @@ fn render_cell(
         .flex_shrink_0()
         .pt_1()
         .px_1()
-        .child(attach_pointer(target, position, entity))
+        .child(interactive)
         .into_any_element()
 }
 
 /// One row in a column: small icon, name, and a chevron for folders.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_column_row(
     id: String,
     entry: &FileEntry,
     background: Option<Hsla>,
     on_accent: bool,
     dimmed: bool,
+    drag: Option<(crate::drag::DragPayload, Entity<Pane>)>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     right_click: Option<(Entity<Pane>, usize)>,
 ) -> AnyElement {
@@ -765,6 +831,39 @@ pub(super) fn render_column_row(
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(on_click)
+                .when_some(drag, |this, (payload, drag_entity)| {
+                    let is_drop_folder = entry.is_dir() && !super::is_app(entry);
+                    let folder_uri = entry.uri.clone();
+                    let ext_uri = entry.uri.clone();
+                    let drop_entity = drag_entity.clone();
+                    let ext_entity = drag_entity;
+                    this.on_drag(payload, |payload, _, _, cx| {
+                        cx.new(|_| crate::drag::DragBadge::new(payload.clone()))
+                    })
+                    .when(is_drop_folder, |this| {
+                        this.drag_over::<crate::drag::DragPayload>(|style, _, _, _| {
+                            style
+                                .bg(theme::accent_soft())
+                                .border_1()
+                                .border_color(theme::accent())
+                        })
+                        .on_drop(move |payload: &crate::drag::DragPayload, window, cx| {
+                            cx.stop_propagation();
+                            let alt = window.modifiers().alt;
+                            let dir = folder_uri.clone();
+                            drop_entity.update(cx, |pane, cx| {
+                                pane.apply_drop(&payload.uris, &dir, alt, cx);
+                            });
+                        })
+                        .on_drop(move |external: &gpui::ExternalPaths, _, cx| {
+                            cx.stop_propagation();
+                            let dir = ext_uri.clone();
+                            ext_entity.update(cx, |pane, cx| {
+                                pane.apply_external_drop(external.paths(), &dir, cx);
+                            });
+                        })
+                    })
+                })
                 .when_some(right_click, |this, (entity, position)| {
                     this.on_mouse_down(MouseButton::Right, move |event, _, cx| {
                         cx.stop_propagation();

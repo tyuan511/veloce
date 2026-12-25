@@ -92,6 +92,10 @@ impl Mounts {
         self.active.remove(&id).map(|active| active.mounted)
     }
 
+    pub fn mounted_ids(&self) -> HashSet<i64> {
+        self.active.keys().copied().collect()
+    }
+
     pub fn take_all(&mut self) -> Vec<Mounted> {
         self.pending.clear();
         self.active.drain().map(|(_, active)| active.mounted).collect()

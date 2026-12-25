@@ -64,3 +64,42 @@ pub fn mount(connection: &SavedConnection) -> Result<Mounted, String> {
         provider: Arc::new(provider),
     })
 }
+
+/// URI id for a zero-config host discovered from `~/.ssh/config`.
+pub fn ssh_config_uri_id(alias: &str) -> String {
+    format!("sshcfg-{alias}")
+}
+
+pub fn ssh_config_root_uri(alias: &str) -> VfsUri {
+    VfsUri::remote(
+        vfs_core::ProtocolScheme::Sftp,
+        ssh_config_uri_id(alias),
+        "/",
+    )
+}
+
+/// Connect directly to a host parsed from `~/.ssh/config` without saving it first.
+pub fn mount_ssh_host(entry: &vfs_core::ssh_config::SshHostEntry) -> Result<Mounted, String> {
+    let user = entry
+        .user
+        .clone()
+        .or_else(|| std::env::var("USER").ok())
+        .unwrap_or_else(|| "root".to_string());
+    let spec = vfs_core::RemoteSpec::Sftp {
+        // Pass the alias when ProxyJump is set so system `ssh` honours the
+        // full `~/.ssh/config` stanza including bastion jump hosts.
+        host: if entry.proxy_jump.is_some() {
+            entry.alias.clone()
+        } else {
+            entry.hostname.clone()
+        },
+        port: entry.port,
+        user,
+        key_path: entry.identity_file.clone(),
+    };
+    let provider = RemoteProvider::connect(&spec).map_err(|error| error.to_string())?;
+    Ok(Mounted {
+        id: ssh_config_uri_id(&entry.alias),
+        provider: Arc::new(provider),
+    })
+}

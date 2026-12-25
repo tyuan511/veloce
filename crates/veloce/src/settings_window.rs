@@ -22,8 +22,8 @@ use crate::{
     persist::Persist,
     platform, remote, secrets,
     settings::{
-        AppSettings, CACHE_CHOICES_MB, DEFAULT_WINDOW_OPACITY, Density, OPACITY_CHOICES,
-        OnConflict, Startup, ThemePref, UpdateMirrorPref,
+        AppSettings, CACHE_CHOICES_MB, DEFAULT_WINDOW_OPACITY, Density, KeymapPreset,
+        OPACITY_CHOICES, OnConflict, Startup, ThemePref, UpdateMirrorPref,
     },
     settings_apply, terminals,
     text_input::TextInput,
@@ -196,6 +196,8 @@ struct ConnectionForm {
     fields: Vec<(Field, Entity<TextInput>)>,
     /// Also mount it as a local folder through FUSE.
     mount: bool,
+    /// Allow writes (write-back staging) on the FUSE mount.
+    mount_writable: bool,
     error: Option<String>,
 }
 
@@ -209,6 +211,7 @@ struct SettingsView {
     module: Module,
     persist: Persist,
     connections: Vec<SavedConnection>,
+    connection_notice: Option<String>,
     form: Option<ConnectionForm>,
     terminal_menu_open: bool,
     thumbnail_bytes: Option<u64>,
@@ -242,6 +245,7 @@ impl SettingsView {
             module: initial_module,
             persist,
             connections: Vec::new(),
+            connection_notice: None,
             form: None,
             terminal_menu_open: false,
             thumbnail_bytes: None,
@@ -435,9 +439,13 @@ impl SettingsView {
         let mount = existing
             .as_ref()
             .is_some_and(|connection| connections::wants_mount(&connection.config));
+        let mount_writable = existing
+            .as_ref()
+            .is_some_and(|connection| connections::wants_writable_mount(&connection.config));
         self.form = Some(ConnectionForm {
             editing,
             mount,
+            mount_writable,
             kind,
             name,
             fields,
@@ -462,8 +470,9 @@ impl SettingsView {
                 .collect(),
         };
         let editing = form.editing;
+        let mount_writable = form.mount && form.mount_writable;
         let config = match connections::validate_with(&draft, editing.is_some()) {
-            Ok(config) => config,
+            Ok(config) => connections::with_mount_writable(&config, mount_writable),
             Err(message) => {
                 form.error = Some(message);
                 cx.notify();
@@ -522,6 +531,112 @@ impl SettingsView {
                         }
                     }
                 }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Import concrete hosts from `~/.ssh/config` into saved connections,
+    /// skipping any names that already exist.
+    fn import_ssh_config(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.persist.store() else {
+            return;
+        };
+        let default_user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let hosts = vfs_core::ssh_config::discover_default_ssh_hosts();
+                    let mut imported = 0usize;
+                    for host in hosts {
+                        let mut map = serde_json::Map::new();
+                        map.insert("host".into(), serde_json::Value::String(host.hostname));
+                        map.insert(
+                            "user".into(),
+                            serde_json::Value::String(
+                                host.user.unwrap_or_else(|| default_user.clone()),
+                            ),
+                        );
+                        if let Some(port) = host.port {
+                            map.insert("port".into(), serde_json::Value::from(port));
+                        }
+                        if let Some(key) = host.identity_file {
+                            map.insert("key".into(), serde_json::Value::String(key));
+                        }
+                        let json = serde_json::Value::Object(map).to_string();
+                        if store.add_connection("ssh", &host.alias, &json).is_ok() {
+                            imported += 1;
+                        }
+                    }
+                    let list = store.list_connections().unwrap_or_default();
+                    (imported, list)
+                })
+                .await;
+            this.update(cx, |view, cx| {
+                let (imported, list) = result;
+                view.connections = list;
+                view.connection_notice = Some(if imported > 0 {
+                    trf("Imported {} SSH host(s) from ~/.ssh/config", &[&imported.to_string()])
+                } else {
+                    tr("No new SSH hosts found in ~/.ssh/config").to_string()
+                });
+                remote::notify_changed(cx, None);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Import S3-compatible profiles from `~/.aws/config` & `~/.aws/credentials`,
+    /// storing secrets in the macOS Keychain rather than SQLite.
+    fn import_aws_profiles(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.persist.store() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let profiles = vfs_core::aws_config::discover_default_aws_profiles();
+                    let mut imported = 0usize;
+                    for profile in profiles {
+                        let Some(access_key) = profile.access_key_id else {
+                            continue;
+                        };
+                        let mut map = serde_json::Map::new();
+                        map.insert("bucket".into(), serde_json::Value::String(profile.name.clone()));
+                        map.insert("access_key".into(), serde_json::Value::String(access_key));
+                        if let Some(region) = profile.region {
+                            map.insert("region".into(), serde_json::Value::String(region));
+                        }
+                        if let Some(endpoint) = profile.endpoint_url {
+                            map.insert("endpoint".into(), serde_json::Value::String(endpoint));
+                        }
+                        let json = serde_json::Value::Object(map).to_string();
+                        if let Ok(id) = store.add_connection("s3", &profile.name, &json) {
+                            if let Some(secret) = profile.secret_access_key {
+                                let _ = crate::secrets::save(id, &secret);
+                            }
+                            imported += 1;
+                        }
+                    }
+                    let list = store.list_connections().unwrap_or_default();
+                    (imported, list)
+                })
+                .await;
+            this.update(cx, |view, cx| {
+                let (imported, list) = result;
+                view.connections = list;
+                view.connection_notice = Some(if imported > 0 {
+                    trf("Imported {} AWS profile(s) (edit bucket name if needed)", &[&imported.to_string()])
+                } else {
+                    tr("No new AWS profiles found in ~/.aws/credentials").to_string()
+                });
+                remote::notify_changed(cx, None);
                 cx.notify();
             })
             .ok();
@@ -1084,6 +1199,8 @@ impl SettingsView {
                         )
                     })
                     .collect();
+                let import_ssh_entity = entity.clone();
+                let import_aws_entity = entity.clone();
                 children.push(
                     div()
                         .flex()
@@ -1091,8 +1208,32 @@ impl SettingsView {
                         .gap_2()
                         .flex_wrap()
                         .children(adders)
+                        .child(button(
+                            eid("import-ssh-config".to_string()),
+                            tr("Import ~/.ssh/config"),
+                            move |_, cx| {
+                                import_ssh_entity.update(cx, |view, cx| view.import_ssh_config(cx));
+                            },
+                        ))
+                        .child(button(
+                            eid("import-aws-profiles".to_string()),
+                            tr("Import ~/.aws/credentials"),
+                            move |_, cx| {
+                                import_aws_entity
+                                    .update(cx, |view, cx| view.import_aws_profiles(cx));
+                            },
+                        ))
                         .into_any_element(),
                 );
+                if let Some(notice) = &self.connection_notice {
+                    children.push(
+                        div()
+                            .text_xs()
+                            .text_color(theme::accent())
+                            .child(notice.clone())
+                            .into_any_element(),
+                    );
+                }
                 children.push(
                     div()
                         .text_xs()
@@ -1122,7 +1263,7 @@ impl SettingsView {
         let mount_entity = entity.clone();
         rows.push(row(
             tr("Mount as a local folder"),
-            Some(tr("Read-only, under ~/Veloce. Needs FUSE-T or macFUSE.")),
+            Some(tr("Mount under ~/Veloce. Needs FUSE-T or macFUSE.")),
             toggle("form-mount", form.mount, move |on, cx| {
                 mount_entity.update(cx, |view, cx| {
                     if let Some(form) = view.form.as_mut() {
@@ -1132,6 +1273,21 @@ impl SettingsView {
                 });
             }),
         ));
+        if form.mount {
+            let rw_entity = entity.clone();
+            rows.push(row(
+                tr("Allow writing (read-write mount)"),
+                Some(tr("Stage edits locally and flush atomically back to the server on close.")),
+                toggle("form-mount-rw", form.mount_writable, move |on, cx| {
+                    rw_entity.update(cx, |view, cx| {
+                        if let Some(form) = view.form.as_mut() {
+                            form.mount_writable = on;
+                        }
+                        cx.notify();
+                    });
+                }),
+            ));
+        }
         if let Some(error) = &form.error {
             rows.push(
                 div()
@@ -1566,6 +1722,22 @@ impl SettingsView {
     fn shortcuts_page(&mut self, s: &AppSettings, cx: &mut Context<Self>) -> AnyElement {
         let entity = cx.entity();
         let mut children: Vec<AnyElement> = Vec::new();
+
+        children.push(section(
+            tr("Keyboard style"),
+            vec![row(
+                tr("Navigation preset"),
+                Some(tr("Vim keeps j/k/h/l single-key navigation; Finder frees letters for type-ahead jumping.")),
+                segmented(
+                    "keymap-preset",
+                    &labels(&KeymapPreset::ALL, KeymapPreset::label),
+                    s.keymap_preset,
+                    |choice, cx| {
+                        settings_apply::commit(cx, |s| s.keymap_preset = choice);
+                    },
+                ),
+            )],
+        ));
 
         let reset_all = entity.clone();
         children.push(

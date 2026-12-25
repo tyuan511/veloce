@@ -90,6 +90,30 @@ pub fn folder_key(uri: &VfsUri) -> String {
 impl gpui::Global for Persist {}
 
 impl Persist {
+    /// Read a fresh snapshot for a newly opened secondary window (`⌘N`): keeps
+    /// current layout, settings and favorites, with clean default tabs.
+    pub fn snapshot_for_new_window(&self, settings: AppSettings) -> Startup {
+        let Some(store) = &self.store else {
+            return Startup {
+                settings,
+                ..Startup::default()
+            };
+        };
+        let layout = LayoutPrefs::from_lookup(|key| store.get_setting(key).ok().flatten());
+        let favorites = store
+            .get_setting(FAVORITES_KEY)
+            .ok()
+            .flatten()
+            .map(|text| favorites_from_json(&text))
+            .unwrap_or_default();
+        Startup {
+            layout,
+            settings,
+            tabs: [(Vec::new(), 0), (Vec::new(), 0)],
+            favorites,
+        }
+    }
+
     /// Open the default database and load everything. On failure the app runs
     /// without persistence and says why on stderr.
     pub fn open() -> (Self, Startup) {

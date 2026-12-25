@@ -111,6 +111,87 @@ pub fn icon_png(bundle: &Path, pixels: u32) -> Option<Vec<u8>> {
     png
 }
 
+/// Single-quote a string safely for POSIX shells (`'foo'` -> `'foo'`,
+/// `a'b` -> `'a'\''b'`).
+pub fn shell_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Build an interactive `ssh -t` command line that lands directly in
+/// `remote_dir` and starts the user's login shell there.
+pub fn build_remote_ssh_command(
+    host: &str,
+    port: Option<u16>,
+    user: &str,
+    key_path: Option<&str>,
+    remote_dir: &str,
+) -> String {
+    let mut parts = vec!["ssh".to_string(), "-t".to_string()];
+    if let Some(port) = port {
+        parts.push("-p".to_string());
+        parts.push(port.to_string());
+    }
+    if let Some(key) = key_path
+        && !key.trim().is_empty()
+    {
+        parts.push("-i".to_string());
+        parts.push(shell_quote(key));
+    }
+    parts.push(shell_quote(&format!("{user}@{host}")));
+    let remote_cmd = format!("cd {} && exec ${{SHELL:-/bin/sh}} -l", shell_quote(remote_dir));
+    parts.push(shell_quote(&remote_cmd));
+    parts.join(" ")
+}
+
+/// Launch the user's preferred terminal running an SSH session directly inside
+/// `remote_dir` on the remote host.
+pub fn open_remote_ssh_terminal(
+    terminal_app: &str,
+    host: &str,
+    port: Option<u16>,
+    user: &str,
+    key_path: Option<&str>,
+    remote_dir: &str,
+) {
+    let ssh_cmd = build_remote_ssh_command(host, port, user, key_path, remote_dir);
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    // Write a short self-deleting `.command` script in temp_dir and open it
+    // with the user's chosen terminal app — works universally across Terminal,
+    // iTerm, Ghostty, Warp, WezTerm and Alacritty without needing Automation
+    // AppleEvents permissions.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let script = std::env::temp_dir().join(format!("veloce-ssh-{stamp}.command"));
+    let body = format!("#!/bin/sh\nrm -f {}\nexec {ssh_cmd}\n", shell_quote(&script.to_string_lossy()));
+    if std::fs::write(&script, body).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700));
+        }
+        let app = if terminal_app.trim().is_empty() {
+            "Terminal"
+        } else {
+            terminal_app
+        };
+        let _ = Command::new("open").args(["-a", app]).arg(&script).spawn();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,5 +248,26 @@ mod tests {
         );
         assert!(icon_file(bundle, "").is_none());
         assert!(icon_file(bundle, "../../evil").is_none());
+    }
+
+    #[test]
+    fn shell_quote_escapes_single_quotes_and_spaces() {
+        assert_eq!(shell_quote("/var/my dir"), "'/var/my dir'");
+        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn remote_ssh_command_includes_port_key_and_target_dir() {
+        let cmd = build_remote_ssh_command(
+            "10.0.0.5",
+            Some(2222),
+            "deploy",
+            Some("/Users/me/.ssh/id_ed25519"),
+            "/srv/my app",
+        );
+        assert!(cmd.contains("ssh -t -p 2222 -i '/Users/me/.ssh/id_ed25519'"));
+        assert!(cmd.contains("'deploy@10.0.0.5'"));
+        assert!(cmd.contains("/srv/my app"));
+        assert!(cmd.contains("cd "));
     }
 }

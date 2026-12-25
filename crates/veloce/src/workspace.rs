@@ -19,6 +19,7 @@ use gpui::{
     svg,
 };
 mod menu_view;
+mod overlays;
 
 use veloce_store::SavedConnection;
 use vfs_core::{FsWatcher, ProtocolScheme, VfsUri, WatchEvent};
@@ -153,8 +154,13 @@ pub struct Workspace {
     split_ratio: f32,
     /// The divider being dragged, if any.
     drag: Option<Divider>,
-    /// Paths copied with Copy / "Copy Item", pasted by Paste Item.
+    /// Prevents starting multiple native macOS drag sessions for one gesture.
+    native_drag_handed_off: bool,
+    /// URIs copied with Copy / "Copy Item", pasted by Paste Item.
     clipboard: FileClipboard,
+    /// OS pasteboard change count captured on the last in-app copy/cut, so an
+    /// external copy (Finder, screenshot) takes precedence over the in-app clipboard.
+    pasteboard_change_count: isize,
     menu: Option<OpenMenu>,
     menu_counter: u64,
     /// Open With applications of the menu that was just closed by a click.
@@ -174,11 +180,27 @@ pub struct Workspace {
     subscriptions: Vec<Subscription>,
     /// Saved remote connections, for the sidebar.
     connections: Vec<SavedConnection>,
+    /// Zero-config SSH hosts auto-discovered from `~/.ssh/config`.
+    ssh_hosts: Vec<vfs_core::ssh_config::SshHostEntry>,
     /// FUSE mounts of the connections that asked for one.
     mounts: Arc<Mutex<Mounts>>,
     services: Services,
-    /// Last error surfaced to the user (transient banner).
+    /// Last error or toast surfaced to the user (transient banner).
     banner: Option<(String, std::time::Instant)>,
+    /// Whether the active toast banner should offer a quick Undo ⌘Z button.
+    banner_undoable: bool,
+    /// Bounded stack of reversible filesystem operations (`⌘Z`).
+    undo: crate::undo::UndoStack,
+    /// Pending local file conflicts when `OnConflict::Ask` is enabled.
+    pub(crate) conflicts: crate::conflict::ConflictQueue,
+    /// Open Multi-Rename dialog (`⇧F2` / `⌥⌘R`).
+    pub(crate) multi_rename: Option<overlays::MultiRenameModal>,
+    /// Open Dual-Pane Compare & Sync dialog (`⌘⇧D`).
+    pub(crate) compare_sync: Option<overlays::CompareSyncModal>,
+    /// Finder-style type-ahead quick-jump buffer.
+    typeahead: crate::typeahead::TypeAhead,
+    /// Mounted external volumes discovered under `/Volumes`.
+    volumes: Vec<crate::volumes::VolumeInfo>,
 }
 
 impl EventEmitter<()> for Workspace {}
@@ -261,7 +283,9 @@ impl Workspace {
             favorites: startup.favorites.clone(),
             favorite_target: None,
             drag: None,
+            native_drag_handed_off: false,
             clipboard: FileClipboard::default(),
+            pasteboard_change_count: crate::pasteboard::change_count(),
             menu: None,
             menu_counter: 0,
             menu_apps: Vec::new(),
@@ -275,13 +299,23 @@ impl Workspace {
             watched_dir: None,
             subscriptions: Vec::new(),
             banner: None,
+            banner_undoable: false,
+            undo: crate::undo::UndoStack::default(),
+            conflicts: crate::conflict::ConflictQueue::default(),
+            multi_rename: None,
+            compare_sync: None,
+            typeahead: crate::typeahead::TypeAhead::default(),
+            volumes: Vec::new(),
             connections: Vec::new(),
+            ssh_hosts: Vec::new(),
             mounts: Arc::new(Mutex::new(Mounts::default())),
             services,
         };
 
         workspace.subscriptions = workspace.wire(cx);
         workspace.reload_connections(cx);
+        workspace.refresh_ssh_hosts(cx);
+        workspace.refresh_volumes(cx);
         workspace.spawn_apps_refresher(cx);
         workspace
     }
@@ -422,6 +456,9 @@ impl Workspace {
                         PaneEvent::Notice(message) => {
                             workspace.banner = Some((message.clone(), std::time::Instant::now()));
                         }
+                        PaneEvent::DropOps(ops) => {
+                            workspace.dispatch_paste_ops(ops.clone(), cx);
+                        }
                     }
                     cx.notify();
                 }),
@@ -433,13 +470,13 @@ impl Workspace {
             workspace.on_settings_changed(cx);
         }));
         subscriptions.push(cx.observe_global::<ConnectionsRevision>(|workspace, cx| {
-            if let Some(id) = cx.global::<ConnectionsRevision>().edited
-                && let Ok(mut registry) = workspace.services.registry.write()
-            {
-                // Reconnect with the new settings the next time it is opened.
-                registry.retain_connections(|_, key| key != id.to_string());
-            }
             if let Some(id) = cx.global::<ConnectionsRevision>().edited {
+                let id_str = id.to_string();
+                workspace.services.remote_cache.invalidate_connection(&id_str);
+                if let Ok(mut registry) = workspace.services.registry.write() {
+                    // Reconnect with the new settings the next time it is opened.
+                    registry.retain_connections(|_, key| key != id_str);
+                }
                 // A mount made with the old settings is replaced by the sync below.
                 let old = workspace.mounts.lock().ok().and_then(|mut mounts| mounts.take(id));
                 if let Some(old) = old {
@@ -458,6 +495,7 @@ impl Workspace {
                     pane.update(cx, |pane, cx| pane.open_selection(cx));
                 }
                 PreviewEvent::OpenWith(at) => workspace.open_apps_menu(*at, cx),
+                PreviewEvent::NativeQuickLook => workspace.open_native_quick_look(cx),
             },
         ));
 
@@ -498,11 +536,14 @@ impl Workspace {
             this.update(cx, |workspace, cx| {
                 if let Ok(mut registry) = workspace.services.registry.write() {
                     registry.retain_connections(|scheme, id| {
-                        list.iter().any(|connection| {
-                            remote::uri_id(connection) == id
-                                && Kind::from_key(&connection.kind)
-                                    .is_some_and(|kind| kind.scheme() == scheme)
-                        })
+                        // Never evict zero-config `~/.ssh/config` sessions when saved
+                        // connections are added or edited.
+                        id.starts_with("sshcfg-")
+                            || list.iter().any(|connection| {
+                                remote::uri_id(connection) == id
+                                    && Kind::from_key(&connection.kind)
+                                        .is_some_and(|kind| kind.scheme() == scheme)
+                            })
                     });
                 }
                 workspace.connections = list;
@@ -553,7 +594,14 @@ impl Workspace {
                         let root = remote::root_uri(&connection)
                             .ok_or_else(|| tr("Unknown connection type").to_string())?;
                         let provider: Arc<dyn vfs_core::VfsProvider> = opened.provider;
-                        veloce_mount::mount(provider, root, &job_point, &connection.name)
+                        let writable = connections::wants_writable_mount(&connection.config);
+                        veloce_mount::mount_with_mode(
+                            provider,
+                            root,
+                            &job_point,
+                            &connection.name,
+                            writable,
+                        )
                     })
                     .await;
                 this.update(cx, |workspace, cx| {
@@ -578,6 +626,163 @@ impl Workspace {
             })
             .detach();
         }
+    }
+
+    /// Drop in-app URIs onto a sidebar folder target.
+    fn drop_into_uri(
+        &mut self,
+        uris: &[VfsUri],
+        target_dir: VfsUri,
+        alt_held: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let ops = crate::drag::plan_drop(uris, &target_dir, alt_held);
+        self.dispatch_paste_ops(ops, cx);
+    }
+
+    /// Drop external OS paths (Finder / desktop / browser) onto a target directory.
+    fn drop_external_into_uri(
+        &mut self,
+        paths: &[PathBuf],
+        target_dir: VfsUri,
+        cx: &mut Context<Self>,
+    ) {
+        let uris: Vec<VfsUri> = paths.iter().map(VfsUri::local).collect();
+        let ops = crate::drag::plan_drop(&uris, &target_dir, true);
+        self.dispatch_paste_ops(ops, cx);
+    }
+
+    /// Drop in-app URIs onto a sidebar remote connection (mounts first if needed).
+    fn drop_into_connection(
+        &mut self,
+        id: i64,
+        uris: &[VfsUri],
+        alt_held: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(connection) = self.connections.iter().find(|c| c.id == id).cloned() else {
+            return;
+        };
+        let Some(root) = remote::root_uri(&connection) else {
+            return;
+        };
+        let mounted = self.services.registry.read().is_ok_and(|registry| {
+            registry.has_connection(root.scheme, &remote::uri_id(&connection))
+        });
+        if mounted {
+            self.drop_into_uri(uris, root, alt_held, cx);
+            return;
+        }
+        let uris = uris.to_vec();
+        let registry = self.services.registry.clone();
+        self.banner = Some((
+            trf("Connecting to {}…", &[&connection.name]),
+            std::time::Instant::now(),
+        ));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let mounted = cx
+                .background_executor()
+                .spawn(async move { remote::mount(&connection) })
+                .await;
+            this.update(cx, |workspace, cx| match mounted {
+                Ok(mounted) => {
+                    if let Ok(mut registry) = registry.write() {
+                        registry.register_connection(mounted.id, mounted.provider);
+                    }
+                    workspace.banner = None;
+                    workspace.drop_into_uri(&uris, root, alt_held, cx);
+                }
+                Err(error) => {
+                    workspace.banner = Some((error.to_string(), std::time::Instant::now()));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Drop external OS files onto a sidebar remote connection.
+    fn drop_external_into_connection(
+        &mut self,
+        id: i64,
+        paths: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        let uris: Vec<VfsUri> = paths.iter().map(VfsUri::local).collect();
+        self.drop_into_connection(id, &uris, true, cx);
+    }
+
+    /// Discover concrete hosts from `~/.ssh/config` off the UI thread so users
+    /// can browse their existing servers with zero configuration.
+    fn refresh_ssh_hosts(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let hosts = cx
+                .background_executor()
+                .spawn(async move { vfs_core::ssh_config::discover_default_ssh_hosts() })
+                .await;
+            this.update(cx, |workspace, cx| {
+                workspace.ssh_hosts = hosts;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Connect directly to a zero-config `~/.ssh/config` host in the focused pane.
+    fn open_ssh_host(
+        &mut self,
+        entry: vfs_core::ssh_config::SshHostEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let root = remote::ssh_config_root_uri(&entry.alias);
+        let uri_id = remote::ssh_config_uri_id(&entry.alias);
+        let side = self.focused;
+        let mounted = self
+            .services
+            .registry
+            .read()
+            .is_ok_and(|registry| registry.has_connection(root.scheme, &uri_id));
+        if mounted {
+            self.pane(side)
+                .update(cx, |pane, cx| pane.navigate_to(root, cx));
+            self.focus_pane(side, window, cx);
+            return;
+        }
+        let alias = entry.alias.clone();
+        self.show_toast(trf("Connecting to {}…", &[&alias]), false, cx);
+        let registry = self.services.registry.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let mounted = cx
+                .background_executor()
+                .spawn(async move { remote::mount_ssh_host(&entry) })
+                .await;
+            this.update_in(cx, |workspace, window, cx| match mounted {
+                Ok(mounted) => {
+                    if let Ok(mut registry) = registry.write() {
+                        registry.register_connection(mounted.id, mounted.provider);
+                    }
+                    workspace.banner = None;
+                    workspace
+                        .pane(side)
+                        .update(cx, |pane, cx| pane.navigate_to(root, cx));
+                    workspace.focus_pane(side, window, cx);
+                    cx.notify();
+                }
+                Err(message) => {
+                    workspace.show_toast(
+                        trf("Cannot connect to {}: {}", &[&alias, &message]),
+                        false,
+                        cx,
+                    );
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Browse a saved connection in the focused pane, connecting first if needed.
@@ -862,10 +1067,14 @@ impl Workspace {
             let pane = self.focused_pane().read(cx);
             (pane.view, pane.listing.show_hidden, pane.sort)
         };
-        let remote = !self.focused_pane().read(cx).current_uri().scheme.is_local();
+        let current_scheme = self.focused_pane().read(cx).current_uri().scheme;
+        let remote = !current_scheme.is_local();
+        let ssh_or_local =
+            current_scheme.is_local() || current_scheme == ProtocolScheme::Sftp;
         let ctx = MenuContext {
             remote,
-            can_paste: !self.clipboard.is_empty(),
+            ssh_or_local,
+            can_paste: !self.clipboard.is_empty() || crate::pasteboard::has_pasteable_content(),
             view,
             show_hidden,
             sort,
@@ -1139,26 +1348,285 @@ impl Workspace {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
     }
 
-    /// Replace the file clipboard and dim whatever was cut, in both panes.
-    fn set_clipboard(&mut self, clipboard: FileClipboard, cx: &mut Context<Self>) {
-        self.clipboard = clipboard;
-        let cut = self.clipboard.cut_paths().to_vec();
+    /// Show a transient Liquid Glass toast, optionally offering a one-click Undo button.
+    pub(crate) fn show_toast(&mut self, message: String, undoable: bool, cx: &mut Context<Self>) {
+        self.banner = Some((message, Instant::now()));
+        self.banner_undoable = undoable;
+        cx.notify();
+    }
+
+    /// Refresh mounted external volumes (`/Volumes`) off the UI thread.
+    fn refresh_volumes(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let volumes = cx
+                .background_executor()
+                .spawn(async move { crate::volumes::discover_volumes() })
+                .await;
+            this.update(cx, |workspace, cx| {
+                workspace.volumes = volumes;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Eject a mounted external volume via `diskutil eject`, navigating any
+    /// pane currently inside that volume back to Home first so the watcher does
+    /// not hold the volume busy.
+    fn eject_volume(&mut self, path: PathBuf, name: String, cx: &mut Context<Self>) {
+        let home_uri = VfsUri::local(&self.home);
+        let mut navigated = false;
         for pane in [self.left.clone(), self.right.clone()] {
-            pane.update(cx, |pane, cx| pane.set_cut_paths(cut.clone(), cx));
+            let inside = pane
+                .read(cx)
+                .current_uri()
+                .as_local_path()
+                .is_some_and(|cur| cur.starts_with(&path));
+            if inside {
+                let target = home_uri.clone();
+                pane.update(cx, |p, cx| p.navigate_to(target, cx));
+                navigated = true;
+            }
+        }
+        if navigated {
+            self.retarget_watcher(cx);
+        }
+        self.show_toast(trf("Ejecting {}…", &[&name]), false, cx);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::volumes::eject_volume(&path) })
+                .await;
+            this.update(cx, |workspace, cx| match result {
+                Ok(()) => {
+                    workspace.show_toast(trf("Ejected {}", &[&name]), false, cx);
+                    workspace.refresh_volumes(cx);
+                }
+                Err(message) => {
+                    workspace.show_toast(message, false, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Dispatch paste/drop operations, honoring `OnConflict::Ask` with the
+    /// interactive conflict modal and recording reversible ops onto `self.undo`.
+    fn dispatch_paste_ops(&mut self, ops: Vec<crate::clipboard::PasteOp>, cx: &mut Context<Self>) {
+        if ops.is_empty() {
+            return;
+        }
+        let any_remote = ops.iter().any(|op| match op {
+            crate::clipboard::PasteOp::Copy { from, to }
+            | crate::clipboard::PasteOp::Move { from, to } => {
+                !from.scheme.is_local() || !to.scheme.is_local()
+            }
+        });
+        if any_remote {
+            self.show_tasks(cx);
+        }
+
+        let conflict_setting = cx.global::<AppSettings>().on_conflict;
+        let ask = conflict_setting == crate::settings::OnConflict::Ask;
+        let ready = if ask {
+            let (immediate, colliding) = crate::conflict::partition_local_conflicts(ops);
+            for item in colliding {
+                self.conflicts.push(item);
+            }
+            immediate
+        } else {
+            ops
+        };
+
+        if !ready.is_empty() {
+            let plan = crate::undo::plan_safe_undo_ops(&ready, conflict_setting.policy());
+            self.push_undo_records(plan.undo_moves, plan.undo_local_copies);
+            if !plan.dispatch.is_empty() {
+                self.focused_pane()
+                    .update(cx, |pane, cx| pane.apply_paste(plan.dispatch, cx));
+            }
         }
         cx.notify();
     }
 
-    /// Paste into `dir`: moves after Cut, copies after Copy.
-    fn paste_into(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+    fn push_undo_records(
+        &mut self,
+        moves: Vec<(VfsUri, VfsUri)>,
+        local_copies: Vec<VfsUri>,
+    ) {
+        if !moves.is_empty() {
+            let label = trf("Moved {} item(s)", &[&moves.len().to_string()]);
+            self.undo.push(label, crate::undo::UndoAction::Moves(moves));
+        }
+        if !local_copies.is_empty() {
+            let label = trf("Copied {} item(s)", &[&local_copies.len().to_string()]);
+            self.undo
+                .push(label, crate::undo::UndoAction::LocalCopies(local_copies));
+        }
+    }
+
+    /// Resolve one or all queued conflicts from the interactive conflict modal.
+    pub(crate) fn resolve_conflict(
+        &mut self,
+        decision: crate::conflict::ConflictDecision,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved = self.conflicts.decide(decision);
+        if !resolved.is_empty() {
+            let mut safe_resolved = Vec::with_capacity(resolved.len());
+            let mut undo_moves = Vec::new();
+            let mut undo_copies = Vec::new();
+            for item in resolved {
+                let plan = crate::undo::plan_safe_undo_ops(
+                    std::slice::from_ref(&item.op),
+                    item.policy,
+                );
+                undo_moves.extend(plan.undo_moves);
+                undo_copies.extend(plan.undo_local_copies);
+                for op in plan.dispatch {
+                    safe_resolved.push(crate::conflict::ResolvedOp {
+                        op,
+                        policy: item.policy,
+                    });
+                }
+            }
+            self.push_undo_records(undo_moves, undo_copies);
+            if !safe_resolved.is_empty() {
+                self.focused_pane()
+                    .update(cx, |pane, cx| pane.apply_resolved_ops(safe_resolved, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Undo the most recent reversible file operation (`⌘Z`).
+    /// Never hard-deletes local files: newly created copies/folders go to Trash,
+    /// and batch renames replay sequentially through two-phase staging.
+    pub(crate) fn perform_undo(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.undo.pop() else {
+            self.show_toast(tr("Nothing to undo").to_string(), false, cx);
+            return;
+        };
+        let label = entry.label.clone();
+        let is_batch_rename = matches!(entry.action, crate::undo::UndoAction::BatchRename(_));
+        let pairs = entry.action.reversed_pairs();
+        let trash_targets = entry.action.trash_targets();
+
+        if is_batch_rename && !pairs.is_empty() {
+            self.services
+                .tasks
+                .batch_rename(pairs, self.services.registry.clone());
+        } else if !pairs.is_empty() {
+            // Never overwrite a newer file that appeared at the original path.
+            let ops: Vec<crate::conflict::ResolvedOp> = pairs
+                .into_iter()
+                .map(|(from, to)| crate::conflict::ResolvedOp {
+                    op: crate::clipboard::PasteOp::Move { from, to },
+                    policy: vfs_core::ops::ConflictPolicy::Skip,
+                })
+                .collect();
+            self.focused_pane()
+                .update(cx, |pane, cx| pane.apply_resolved_ops(ops, cx));
+        }
+        for uri in trash_targets {
+            if let Some(path) = uri.as_local_path()
+                && path.exists()
+            {
+                self.services.tasks.trash(path);
+            }
+        }
+        self.focused_pane()
+            .update(cx, |pane, cx| pane.reload_when_idle(cx));
+        self.show_toast(trf("Undid: {}", &[&label]), false, cx);
+    }
+
+    /// Ensure the transfer task panel is visible (used when starting remote transfers).
+    fn show_tasks(&mut self, cx: &mut Context<Self>) {
+        if !self.tasks_open {
+            self.tasks_open = true;
+            self.tasks.update(cx, |panel, cx| {
+                if !panel.open {
+                    panel.toggle(cx);
+                }
+            });
+            self.save_layout(cx);
+            cx.notify();
+        }
+    }
+
+    /// Replace the file clipboard and dim whatever was cut, in both panes.
+    fn set_clipboard(&mut self, clipboard: FileClipboard, cx: &mut Context<Self>) {
+        self.clipboard = clipboard;
+        let cut = self.clipboard.cut_uris().to_vec();
+        for pane in [self.left.clone(), self.right.clone()] {
+            pane.update(cx, |pane, cx| pane.set_cut_uris(cut.clone(), cx));
+        }
+        cx.notify();
+    }
+
+    /// Copy or cut selected URIs (local or remote). Local paths are also written
+    /// to the macOS `NSPasteboard` as native file URLs so Finder, Slack, WeChat
+    /// and browsers accept `⌘V` directly.
+    fn yank_selection(&mut self, cut: bool, cx: &mut Context<Self>) {
+        let entries = self.focused_pane().read(cx).selection_or_cursor();
+        if entries.is_empty() {
+            return;
+        }
+        let uris: Vec<VfsUri> = entries.iter().map(|entry| entry.uri.clone()).collect();
+        let local_paths: Vec<PathBuf> = uris.iter().filter_map(VfsUri::as_local_path).collect();
+        if !local_paths.is_empty() && local_paths.len() == uris.len() {
+            self.pasteboard_change_count = crate::pasteboard::write_file_urls(&local_paths);
+        } else {
+            let text: Vec<String> = uris.iter().map(ToString::to_string).collect();
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.join("\n")));
+            self.pasteboard_change_count = crate::pasteboard::change_count();
+        }
+        let clipboard = if cut {
+            FileClipboard::cut(uris)
+        } else {
+            FileClipboard::copy(uris)
+        };
+        self.set_clipboard(clipboard, cx);
+    }
+
+    /// Paste into `dir` (local or remote). Checks the OS pasteboard first when
+    /// it changed outside Veloce (or when the in-app clipboard is empty), so files
+    /// copied in Finder and screenshots on the clipboard paste seamlessly.
+    fn paste_into(&mut self, dir: VfsUri, cx: &mut Context<Self>) {
+        let os_changed = crate::pasteboard::change_count() != self.pasteboard_change_count;
+        if os_changed || self.clipboard.is_empty() {
+            match crate::pasteboard::read_system_pasteboard() {
+                crate::pasteboard::SystemPasteboard::Files(paths) if !paths.is_empty() => {
+                    let uris: Vec<VfsUri> = paths.into_iter().map(VfsUri::local).collect();
+                    let ops = FileClipboard::copy(uris).plan_paste(&dir);
+                    if !ops.is_empty() {
+                        self.dispatch_paste_ops(ops, cx);
+                        return;
+                    }
+                }
+                crate::pasteboard::SystemPasteboard::ImagePng(png) if !png.is_empty() => {
+                    self.focused_pane()
+                        .update(cx, |pane, cx| pane.paste_image_png(dir, png, cx));
+                    self.show_toast(tr("Saved image from clipboard").to_string(), false, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         let ops = self.clipboard.plan_paste(&dir);
         if ops.is_empty() {
             return;
         }
-        self.focused_pane()
-            .update(cx, |pane, cx| pane.apply_paste(ops, cx));
+        let was_cut = self.clipboard.is_cut();
+        self.dispatch_paste_ops(ops, cx);
         let clipboard = std::mem::take(&mut self.clipboard).after_paste();
         self.set_clipboard(clipboard, cx);
+        if was_cut {
+            self.show_toast(tr("Moved items").to_string(), true, cx);
+        }
     }
 
     /// One entry point for the menu rows and their keyboard shortcuts, so both
@@ -1189,20 +1657,41 @@ impl Workspace {
                 pane.update(cx, |pane, cx| pane.show_package_contents(cx));
             }
             MenuAction::OpenInTerminal => {
-                let target = {
+                let target_uri = {
                     let pane = pane.read(cx);
                     match pane.cursor_entry() {
                         Some(entry) if entry.is_dir() && !pane.listing.selected.is_empty() => {
-                            entry.uri.as_local_path()
+                            entry.uri.clone()
                         }
-                        _ => pane.current_uri().as_local_path(),
+                        _ => pane.current_uri(),
                     }
                 };
-                if let Some(dir) = target {
-                    let app = cx.global::<AppSettings>().terminal_app.clone();
+                let app = cx.global::<AppSettings>().terminal_app.clone();
+                if let Some(dir) = target_uri.as_local_path() {
                     Self::open_terminal_at(&dir, &app);
+                } else if let Some((host, port, user, key)) = self.resolve_sftp_coords(&target_uri)
+                {
+                    let dir = target_uri.path.clone();
+                    crate::terminals::open_remote_ssh_terminal(
+                        &app,
+                        &host,
+                        port,
+                        &user,
+                        key.as_deref(),
+                        &dir,
+                    );
+                } else {
+                    self.show_toast(
+                        tr("Open in Terminal is only available for local and SSH folders")
+                            .to_string(),
+                        false,
+                        cx,
+                    );
                 }
             }
+            MenuAction::OpenInEditor => self.open_in_editor(cx),
+            MenuAction::MultiRename => self.open_multi_rename(cx),
+            MenuAction::CalculateDirSizes => self.calculate_dir_sizes(cx),
             MenuAction::Preview => self.show_inspector(cx),
             MenuAction::Compress(format) => {
                 pane.update(cx, |pane, cx| pane.compress_selection(format, cx))
@@ -1223,26 +1712,21 @@ impl Workspace {
                 }
             }
             MenuAction::Cut => {
-                let paths = pane.read(cx).selection_paths();
-                Self::copy_text_to_clipboard(&paths, cx);
-                self.set_clipboard(FileClipboard::cut(paths), cx);
+                self.yank_selection(true, cx);
             }
             MenuAction::Copy => {
-                let paths = pane.read(cx).selection_paths();
-                Self::copy_text_to_clipboard(&paths, cx);
-                self.set_clipboard(FileClipboard::copy(paths), cx);
+                self.yank_selection(false, cx);
             }
             MenuAction::Paste => {
-                if let Some(dir) = pane.read(cx).current_uri().as_local_path() {
-                    self.paste_into(dir, cx);
-                }
+                let dir = pane.read(cx).current_uri();
+                self.paste_into(dir, cx);
             }
             MenuAction::PasteInto => {
                 let dir = pane
                     .read(cx)
                     .cursor_entry()
                     .filter(|entry| entry.is_dir())
-                    .and_then(|entry| entry.uri.as_local_path());
+                    .map(|entry| entry.uri.clone());
                 if let Some(dir) = dir {
                     self.paste_into(dir, cx);
                 }
@@ -1487,8 +1971,17 @@ impl Workspace {
                     crate::palette::CommandId::NewTab => {
                         pane.update(cx, |pane, cx| pane.new_tab(cx));
                     }
+                    crate::palette::CommandId::NewWindow => {
+                        let persist = cx.global::<Persist>().clone();
+                        let startup =
+                            persist.snapshot_for_new_window(cx.global::<AppSettings>().clone());
+                        crate::open_workspace_window(cx, persist, startup);
+                    }
                     crate::palette::CommandId::TogglePreview => {
                         pane.update(cx, |pane, cx| pane.toggle_preview(cx));
+                    }
+                    crate::palette::CommandId::NativeQuickLook => {
+                        self.open_native_quick_look(cx);
                     }
                     crate::palette::CommandId::ToggleTasks => {
                         self.tasks_open = !self.tasks_open;
@@ -1503,8 +1996,24 @@ impl Workspace {
                     crate::palette::CommandId::TrashSelection => {
                         self.delete_selection(cx);
                     }
+                    crate::palette::CommandId::Undo => {
+                        self.perform_undo(cx);
+                    }
+                    crate::palette::CommandId::MultiRename => {
+                        self.open_multi_rename(cx);
+                    }
+                    crate::palette::CommandId::CompareSync => {
+                        self.open_compare_sync(cx);
+                    }
+                    crate::palette::CommandId::CalculateDirSizes => {
+                        self.calculate_dir_sizes(cx);
+                    }
+                    crate::palette::CommandId::OpenInEditor => {
+                        self.open_in_editor(cx);
+                    }
                     crate::palette::CommandId::Refresh => {
                         pane.update(cx, |pane, cx| pane.refresh(cx));
+                        self.refresh_volumes(cx);
                     }
                     crate::palette::CommandId::CycleSort => {
                         pane.update(cx, |pane, cx| pane.cycle_sort(cx));
@@ -1630,18 +2139,338 @@ impl Workspace {
             return;
         }
         let pane = self.focused_pane();
+        let current_dir = pane.read(cx).current_uri();
         match kind {
             InlinePrompt::NewFolder => {
+                let created = current_dir.join(&value);
+                if created.scheme.is_local() {
+                    self.undo.push(
+                        trf("Created folder “{}”", &[&value]),
+                        crate::undo::UndoAction::LocalCreate(created),
+                    );
+                }
                 pane.update(cx, |pane, cx| pane.create_dir(&value, cx));
+                self.show_toast(trf("Created folder “{}”", &[&value]), current_dir.scheme.is_local(), cx);
             }
             InlinePrompt::NewFile => {
+                let created = current_dir.join(&value);
+                if created.scheme.is_local() {
+                    self.undo.push(
+                        trf("Created file “{}”", &[&value]),
+                        crate::undo::UndoAction::LocalCreate(created),
+                    );
+                }
                 pane.update(cx, |pane, cx| pane.create_file(&value, cx));
+                self.show_toast(trf("Created file “{}”", &[&value]), current_dir.scheme.is_local(), cx);
             }
             InlinePrompt::Rename => {
+                if let Some(entry) = pane.read(cx).cursor_entry().cloned()
+                    && entry.name != value
+                {
+                    let to = entry
+                        .uri
+                        .parent()
+                        .unwrap_or_else(|| entry.uri.with_path("/"))
+                        .join(&value);
+                    self.undo.push(
+                        trf("Renamed “{}”", &[&entry.name]),
+                        crate::undo::UndoAction::Rename {
+                            from: entry.uri,
+                            to,
+                        },
+                    );
+                    self.show_toast(trf("Renamed to “{}”", &[&value]), true, cx);
+                }
                 pane.update(cx, |pane, cx| pane.rename_cursor(&value, cx));
             }
         }
         cx.notify();
+    }
+
+    /// Resolve `(host, port, user, key_path)` for an SFTP URI, whether it comes
+    /// from a saved SSH connection or a zero-config `~/.ssh/config` host.
+    fn resolve_sftp_coords(
+        &self,
+        uri: &VfsUri,
+    ) -> Option<(String, Option<u16>, String, Option<String>)> {
+        if uri.scheme != ProtocolScheme::Sftp {
+            return None;
+        }
+        let cid = uri.connection_id.as_deref()?;
+        if let Some(alias) = cid.strip_prefix("sshcfg-") {
+            let host = self.ssh_hosts.iter().find(|h| h.alias == alias)?;
+            let user = host
+                .user
+                .clone()
+                .or_else(|| std::env::var("USER").ok())
+                .unwrap_or_else(|| "root".to_string());
+            let target_host = if host.proxy_jump.is_some() {
+                host.alias.clone()
+            } else {
+                host.hostname.clone()
+            };
+            return Some((target_host, host.port, user, host.identity_file.clone()));
+        }
+        let conn = self
+            .connections
+            .iter()
+            .find(|c| remote::uri_id(c) == cid && Kind::from_key(&c.kind) == Some(Kind::Ssh))?;
+        let spec = connections::to_spec(Kind::Ssh, &conn.config, None).ok()?;
+        match spec {
+            vfs_core::RemoteSpec::Sftp {
+                host,
+                port,
+                user,
+                key_path,
+            } => Some((host, port, user, key_path)),
+            _ => None,
+        }
+    }
+
+    fn open_native_quick_look(&mut self, cx: &mut Context<Self>) {
+        let entries = self.focused_pane().read(cx).selection_or_cursor();
+        if entries.is_empty() {
+            return;
+        }
+        let local_paths: Vec<PathBuf> = entries
+            .iter()
+            .filter_map(|e| e.uri.as_local_path())
+            .collect();
+        if !local_paths.is_empty() && local_paths.len() == entries.len() {
+            if let Err(err) = crate::ql_panel::open_native_quick_look(&local_paths) {
+                self.show_toast(err, false, cx);
+            }
+            return;
+        }
+        // Remote file: stage to temporary cache then invoke native Quick Look.
+        let Some(first) = entries.into_iter().next() else {
+            return;
+        };
+        if first.is_dir() {
+            self.show_toast(tr("Cannot Quick Look a remote folder").to_string(), false, cx);
+            return;
+        }
+        let Ok(provider) = self.services.provider_for(&first.uri) else {
+            return;
+        };
+        let uri_text = first.uri.to_string();
+        let mut hasher = sha2::Sha256::new();
+        use sha2::Digest as _;
+        hasher.update(uri_text.as_bytes());
+        let hash = hex::encode(&hasher.finalize()[..8]);
+        let dst = crate::ql_panel::remote_ql_cache_path(&hash, &first.name);
+        let uri = first.uri.clone();
+        self.show_toast(trf("Downloading {} for Quick Look…", &[&first.name]), false, cx);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    use futures::StreamExt as _;
+                    use std::io::Write as _;
+                    crate::ql_panel::prepare_parent(&dst)?;
+                    let mut stream = provider
+                        .read_stream(&uri, 0, None)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let mut file = std::fs::File::create(&dst)
+                        .map_err(|e| format!("Cannot write preview cache: {e}"))?;
+                    while let Some(chunk) = stream.next().await {
+                        let bytes = chunk.map_err(|e| e.to_string())?;
+                        file.write_all(&bytes)
+                            .map_err(|e| format!("Cannot write preview cache: {e}"))?;
+                    }
+                    crate::ql_panel::open_native_quick_look(&[dst])
+                })
+                .await;
+            this.update(cx, |workspace, cx| match result {
+                Ok(()) => {
+                    workspace.banner = None;
+                    cx.notify();
+                }
+                Err(msg) => workspace.show_toast(msg, false, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_multi_rename(&mut self, cx: &mut Context<Self>) {
+        let entries = self.focused_pane().read(cx).selection_or_cursor();
+        if entries.is_empty() {
+            self.show_toast(tr("Select one or more items to batch rename").to_string(), false, cx);
+            return;
+        }
+        let template = cx.new(|cx| TextInput::new(tr("Optional template, e.g. photo_{n:03}{ext}"), cx));
+        let find = cx.new(|cx| TextInput::new(tr("Text or regex…"), cx));
+        let replace = cx.new(|cx| TextInput::new(tr("Replacement…"), cx));
+        let mut modal_subs = Vec::with_capacity(3);
+        for input in [&template, &find, &replace] {
+            let sub = cx.subscribe(input, |ws, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(_) => cx.notify(),
+                TextInputEvent::Submit(_) => ws.apply_multi_rename(cx),
+                TextInputEvent::Cancel => {
+                    ws.multi_rename = None;
+                    cx.notify();
+                }
+            });
+            modal_subs.push(sub);
+        }
+        self.multi_rename = Some(overlays::MultiRenameModal {
+            entries,
+            template,
+            find,
+            replace,
+            use_regex: false,
+            case_mode: vfs_core::multi_rename::CaseMode::Keep,
+            _subscriptions: modal_subs,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn apply_multi_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.multi_rename.as_ref() else {
+            return;
+        };
+        let plan = modal.plan(cx);
+        if plan.has_conflicts || plan.regex_error.is_some() || plan.changed_count == 0 {
+            return;
+        }
+        let pairs: Vec<(VfsUri, VfsUri)> = plan
+            .rows
+            .into_iter()
+            .filter(|r| matches!(r.status, vfs_core::multi_rename::RenameRowStatus::Ready))
+            .map(|r| (r.original_uri, r.new_uri))
+            .collect();
+        self.multi_rename = None;
+        if pairs.is_empty() {
+            cx.notify();
+            return;
+        }
+        let count = pairs.len();
+        self.undo.push(
+            trf("Batch renamed {} item(s)", &[&count.to_string()]),
+            crate::undo::UndoAction::BatchRename(pairs.clone()),
+        );
+        self.services
+            .tasks
+            .batch_rename(pairs, self.services.registry.clone());
+        self.focused_pane()
+            .update(cx, |pane, cx| pane.reload_when_idle(cx));
+        self.show_toast(
+            trf("Renamed {} item(s)", &[&count.to_string()]),
+            true,
+            cx,
+        );
+    }
+
+    fn open_compare_sync(&mut self, cx: &mut Context<Self>) {
+        if !self.split {
+            self.split = true;
+            let uri = self.left.read(cx).current_uri();
+            self.right.update(cx, |pane, cx| pane.navigate_to(uri, cx));
+            self.save_layout(cx);
+        }
+        let (left_dir, left_entries) = {
+            let p = self.left.read(cx);
+            (p.current_uri(), p.listing.entries.clone())
+        };
+        let (right_dir, right_entries) = {
+            let p = self.right.read(cx);
+            (p.current_uri(), p.listing.entries.clone())
+        };
+        self.compare_sync = Some(overlays::CompareSyncModal::new(
+            left_dir,
+            right_dir,
+            left_entries,
+            right_entries,
+            vfs_core::sync::SyncMode::Bidirectional,
+        ));
+        cx.notify();
+    }
+
+    pub(crate) fn apply_compare_sync(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.compare_sync.take() else {
+            return;
+        };
+        let transfers =
+            vfs_core::sync::plan_sync_transfers(&modal.rows, &modal.left_dir, &modal.right_dir);
+        if transfers.is_empty() {
+            cx.notify();
+            return;
+        }
+        let count = transfers.len();
+        let resolved: Vec<crate::conflict::ResolvedOp> = transfers
+            .into_iter()
+            .map(|t| crate::conflict::ResolvedOp {
+                op: crate::clipboard::PasteOp::Copy {
+                    from: t.source,
+                    to: t.target,
+                },
+                policy: vfs_core::ops::ConflictPolicy::Overwrite,
+            })
+            .collect();
+        self.show_tasks(cx);
+        self.focused_pane()
+            .update(cx, |pane, cx| pane.apply_resolved_ops(resolved, cx));
+        self.show_toast(trf("Syncing {} item(s)…", &[&count.to_string()]), false, cx);
+    }
+
+    fn calculate_dir_sizes(&mut self, cx: &mut Context<Self>) {
+        self.focused_pane()
+            .update(cx, |pane, cx| pane.calculate_folder_sizes(cx));
+        self.show_toast(tr("Calculating folder sizes…").to_string(), false, cx);
+    }
+
+    fn open_in_editor(&mut self, cx: &mut Context<Self>) {
+        let pane = self.focused_pane();
+        let (target_uri, is_dir) = {
+            let p = pane.read(cx);
+            match p.cursor_entry() {
+                Some(entry) if !p.listing.selected.is_empty() => (entry.uri.clone(), entry.is_dir()),
+                _ => (p.current_uri(), true),
+            }
+        };
+        let sftp_coords = self.resolve_sftp_coords(&target_uri);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let editors = crate::editors::discover_editors();
+                    if let Some(local) = target_uri.as_local_path() {
+                        let editor = editors
+                            .first()
+                            .ok_or_else(|| "No supported editor (Zed, Cursor, VS Code) found".to_string())?;
+                        crate::editors::open_local_in_editor(editor, &local)?;
+                        return Ok::<_, String>(editor.name.clone());
+                    }
+                    if let Some((host, port, user, _)) = sftp_coords {
+                        let remote_target = crate::editors::RemoteSshTarget {
+                            user,
+                            host,
+                            port,
+                            remote_path: target_uri.path.clone(),
+                        };
+                        let editor = editors
+                            .iter()
+                            .find(|e| crate::editors::remote_editor_uri(&e.name, &remote_target).is_some())
+                            .ok_or_else(|| {
+                                "No SSH-capable editor (Zed, Cursor, VS Code, Windsurf) found".to_string()
+                            })?;
+                        crate::editors::open_remote_in_editor(editor, &remote_target, is_dir)?;
+                        return Ok(editor.name.clone());
+                    }
+                    Err("Open in Editor supports local and SSH/SFTP paths".to_string())
+                })
+                .await;
+            this.update(cx, |workspace, cx| match result {
+                Ok(editor_name) => {
+                    workspace.show_toast(trf("Opened in {}", &[&editor_name]), false, cx);
+                }
+                Err(msg) => workspace.show_toast(msg, false, cx),
+            })
+            .ok();
+        })
+        .detach();
     }
 }
 
@@ -1917,6 +2746,7 @@ impl Workspace {
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.native_drag_handed_off = false;
         if self.drag.take().is_some() {
             // Save once the drag ends, not on every pointer move.
             self.save_layout(cx);
@@ -1985,6 +2815,41 @@ impl Workspace {
     fn on_refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
         let pane = self.focused_pane();
         pane.update(cx, |pane, cx| pane.refresh(cx));
+        self.refresh_volumes(cx);
+    }
+
+    fn on_undo(&mut self, _: &UndoAction, _: &mut Window, cx: &mut Context<Self>) {
+        self.perform_undo(cx);
+    }
+
+    fn on_multi_rename(&mut self, _: &MultiRename, _: &mut Window, cx: &mut Context<Self>) {
+        self.open_multi_rename(cx);
+    }
+
+    fn on_compare_sync(&mut self, _: &CompareSync, _: &mut Window, cx: &mut Context<Self>) {
+        self.open_compare_sync(cx);
+    }
+
+    fn on_calculate_dir_sizes(
+        &mut self,
+        _: &CalculateDirSizes,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.calculate_dir_sizes(cx);
+    }
+
+    fn on_open_in_editor(&mut self, _: &OpenInEditor, _: &mut Window, cx: &mut Context<Self>) {
+        self.open_in_editor(cx);
+    }
+
+    fn on_native_quick_look(
+        &mut self,
+        _: &NativeQuickLook,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_native_quick_look(cx);
     }
 
     fn on_cycle_sort(&mut self, _: &CycleSort, _: &mut Window, cx: &mut Context<Self>) {
@@ -1994,11 +2859,18 @@ impl Workspace {
 
     /// Esc is the universal "back out": overlay → filter → selection.
     fn on_close_overlay(&mut self, _: &CloseOverlay, _: &mut Window, cx: &mut Context<Self>) {
+        self.typeahead.clear();
         if self.palette.read(cx).open
             || self.prompt.is_some()
             || self.menu.is_some()
             || self.info.is_some()
+            || !self.conflicts.is_empty()
+            || self.multi_rename.is_some()
+            || self.compare_sync.is_some()
         {
+            self.conflicts.clear();
+            self.multi_rename = None;
+            self.compare_sync = None;
             self.close_overlays(cx);
             return;
         }
@@ -2021,11 +2893,50 @@ impl Workspace {
         cx.quit();
     }
 
-    /// Route keys to the palette while it is open, before the global keymap runs.
+    /// Route keys to the palette while it is open, before the global keymap runs,
+    /// and handle Finder-mode type-ahead jumping when no overlay is open.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let palette_open = self.palette.read(cx).open;
         let prompt_open = self.prompt.is_some();
         if !palette_open && !prompt_open {
+            let no_modal = self.multi_rename.is_none()
+                && self.compare_sync.is_none()
+                && self.conflicts.is_empty()
+                && self.menu.is_none()
+                && self.info.is_none()
+                && !self.focused_pane().read(cx).filter_active;
+            let finder_mode =
+                cx.global::<AppSettings>().keymap_preset == crate::settings::KeymapPreset::Finder;
+            let mods = event.keystroke.modifiers;
+            if no_modal
+                && finder_mode
+                && !mods.platform
+                && !mods.control
+                && !mods.alt
+                && let Some(ch) = event.keystroke.key_char.as_deref()
+                && ch.chars().all(|c| !c.is_control())
+                && !ch.trim().is_empty()
+            {
+                let prefix = self.typeahead.push(ch, Instant::now()).to_string();
+                let pane = self.focused_pane();
+                let matched_pos = {
+                    let p = pane.read(cx);
+                    crate::typeahead::find_typeahead_position(
+                        &p.listing.entries,
+                        &p.listing.visible,
+                        &prefix,
+                        p.listing.visible_cursor(),
+                    )
+                };
+                if let Some(pos) = matched_pos {
+                    pane.update(cx, |pane, cx| {
+                        pane.set_cursor_position(pos, false, cx);
+                        pane.scroll_to_cursor();
+                    });
+                    self.sync_preview(cx);
+                    cx.stop_propagation();
+                }
+            }
             return;
         }
         let key = event.keystroke.key.as_str();
@@ -2173,6 +3084,23 @@ impl Render for Workspace {
         let tasks_open = self.tasks_open;
         let palette = self.palette.clone();
         let sidebar = self.render_sidebar(window, cx);
+        let conflict_modal = self.conflicts.current().cloned().map(|item| {
+            overlays::render_conflict_modal(
+                &item,
+                self.conflicts.remaining(),
+                self.conflicts.apply_to_all,
+                cx,
+            )
+        });
+        let multi_rename_modal = self
+            .multi_rename
+            .as_ref()
+            .map(|modal| overlays::render_multi_rename_modal(modal, cx));
+        let compare_sync_modal = self
+            .compare_sync
+            .as_ref()
+            .map(|modal| overlays::render_compare_sync_modal(modal, cx));
+        let toast_undoable = self.banner_undoable && !self.undo.is_empty();
         let menu = self.render_context_menu(window, cx);
         let info = self.render_info(cx);
         let active_drag = self.drag;
@@ -2187,6 +3115,26 @@ impl Render for Workspace {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_drag_move::<crate::drag::DragPayload>(cx.listener(
+                |workspace, event: &gpui::DragMoveEvent<crate::drag::DragPayload>, window, _cx| {
+                    if workspace.native_drag_handed_off {
+                        return;
+                    }
+                    let bounds = window.viewport_size();
+                    let pos = event.event.position;
+                    if crate::drag::is_near_window_edge(
+                        f32::from(pos.x),
+                        f32::from(pos.y),
+                        f32::from(bounds.width),
+                        f32::from(bounds.height),
+                        6.0,
+                    ) && let Some(paths) = event.drag(_cx).local_paths()
+                        && crate::drag::start_native_file_drag(window, &paths)
+                    {
+                        workspace.native_drag_handed_off = true;
+                    }
+                },
+            ))
             .on_action(cx.listener(Self::on_view_icons))
             .on_action(cx.listener(Self::on_view_list))
             .on_action(cx.listener(Self::on_toggle_hidden))
@@ -2218,6 +3166,12 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_copy_as_path))
             .on_action(cx.listener(Self::on_delete_items))
             .on_action(cx.listener(Self::on_properties))
+            .on_action(cx.listener(Self::on_undo))
+            .on_action(cx.listener(Self::on_multi_rename))
+            .on_action(cx.listener(Self::on_compare_sync))
+            .on_action(cx.listener(Self::on_calculate_dir_sizes))
+            .on_action(cx.listener(Self::on_open_in_editor))
+            .on_action(cx.listener(Self::on_native_quick_look))
             .on_action(cx.listener(Self::on_start_filter))
             .on_action(cx.listener(Self::on_open_palette))
             .on_action(cx.listener(Self::on_open_commands))
@@ -2310,9 +3264,14 @@ impl Render for Workspace {
             })
             .when(palette_open, |this| this.child(palette))
             .when_some(info, |this, info| this.child(info))
+            .when_some(conflict_modal, |this, modal| this.child(modal))
+            .when_some(multi_rename_modal, |this, modal| this.child(modal))
+            .when_some(compare_sync_modal, |this, modal| this.child(modal))
             // Last, so a menu opened over the inspector is drawn above it.
             .when_some(menu, |this, menu| this.child(menu))
-            .when_some(banner, |this, message| this.child(render_banner(&message)))
+            .when_some(banner, |this, message| {
+                this.child(overlays::render_toast_banner(&message, toast_undoable, cx))
+            })
     }
 }
 
@@ -2859,9 +3818,20 @@ impl Workspace {
         let current = here.path.clone();
         let mut favorites = self.places.clone();
         favorites.extend(favorite_rows(&self.favorites, &self.places));
+        let mut locations = location_places();
+        let trash_dir = self.home.join(".Trash");
+        if trash_dir.is_dir() {
+            locations.push(Place {
+                label: tr("Trash").to_string(),
+                path: trash_dir,
+                icon: icons::FOLDER,
+                is_file: false,
+                starred: false,
+            });
+        }
         let sections = vec![
             (tr("Favorites"), favorites),
-            (tr("Locations"), location_places()),
+            (tr("Locations"), locations),
         ];
 
         let top_safe = if cfg!(target_os = "macos") && !window.is_fullscreen() {
@@ -2901,31 +3871,195 @@ impl Workspace {
                 let entity = cx.entity();
                 let menu_entity = cx.entity();
                 let menu_path = place.path.clone();
+                let drop_entity = cx.entity();
+                let ext_drop_entity = cx.entity();
+                let drop_target = place.path.clone();
+                let ext_target = place.path.clone();
+                let mut row = sidebar_row(format!("place-{index}"), active, place.icon, place.label)
+                    .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                        let path = menu_path.clone();
+                        let position = event.position;
+                        menu_entity.update(cx, |workspace, cx| {
+                            workspace.open_favorite_menu(path, !is_file, starred, position, cx)
+                        });
+                    })
+                    .on_click(move |_, window, cx| {
+                        let target = target.clone();
+                        entity.update(cx, |workspace, cx| {
+                            let side = workspace.focused;
+                            workspace.pane(side).update(cx, |pane, cx| {
+                                if is_file {
+                                    pane.reveal_file(&target, cx)
+                                } else {
+                                    pane.navigate_to(VfsUri::local(&target), cx)
+                                }
+                            });
+                            workspace.focus_pane(side, window, cx);
+                        });
+                    });
+                if !is_file {
+                    row = row
+                        .drag_over::<crate::drag::DragPayload>(|style, _, _, _| {
+                            style
+                                .bg(theme::accent_soft())
+                                .border_1()
+                                .border_color(theme::accent())
+                        })
+                        .drag_over::<gpui::ExternalPaths>(|style, _, _, _| {
+                            style
+                                .bg(theme::accent_soft())
+                                .border_1()
+                                .border_color(theme::accent())
+                        })
+                        .on_drop(move |payload: &crate::drag::DragPayload, window, cx| {
+                            let alt = window.modifiers().alt;
+                            let dir = VfsUri::local(&drop_target);
+                            drop_entity.update(cx, |workspace, cx| {
+                                workspace.drop_into_uri(&payload.uris, dir, alt, cx);
+                            });
+                        })
+                        .on_drop(move |external: &gpui::ExternalPaths, _, cx| {
+                            let dir = VfsUri::local(&ext_target);
+                            ext_drop_entity.update(cx, |workspace, cx| {
+                                workspace.drop_external_into_uri(external.paths(), dir, cx);
+                            });
+                        });
+                }
+                list = list.child(row);
+                index += 1;
+            }
+        }
+
+        if !self.volumes.is_empty() {
+            for (vidx, volume) in self.volumes.iter().enumerate() {
+                let active = local_here && current == volume.path.to_string_lossy();
+                let vol_path = volume.path.clone();
+                let drop_vol_path = volume.path.clone();
+                let ext_vol_path = volume.path.clone();
+                let eject_path = volume.path.clone();
+                let eject_name = volume.name.clone();
+                let ratio = volume.used_ratio();
+                let nav_entity = cx.entity();
+                let drop_entity = cx.entity();
+                let ext_entity = cx.entity();
+                let eject_entity = cx.entity();
                 list = list.child(
-                    sidebar_row(format!("place-{index}"), active, place.icon, place.label)
-                        .on_mouse_down(MouseButton::Right, move |event, _, cx| {
-                            let path = menu_path.clone();
-                            let position = event.position;
-                            menu_entity.update(cx, |workspace, cx| {
-                                workspace.open_favorite_menu(path, !is_file, starred, position, cx)
+                    div()
+                        .id(gpui::ElementId::Name(format!("volume-{vidx}").into()))
+                        .group("vol-row")
+                        .px(px(9.0))
+                        .py(px(5.0))
+                        .rounded(px(8.0))
+                        .cursor_pointer()
+                        .when(active, |d| d.bg(theme::glass_active_pill()))
+                        .when(!active, |d| d.hover(|h| h.bg(theme::glass_hover_pill())))
+                        .drag_over::<crate::drag::DragPayload>(|style, _, _, _| {
+                            style
+                                .bg(theme::accent_soft())
+                                .border_1()
+                                .border_color(theme::accent())
+                        })
+                        .on_drop(move |payload: &crate::drag::DragPayload, window, cx| {
+                            let alt = window.modifiers().alt;
+                            let dir = VfsUri::local(&drop_vol_path);
+                            drop_entity.update(cx, |workspace, cx| {
+                                workspace.drop_into_uri(&payload.uris, dir, alt, cx);
+                            });
+                        })
+                        .on_drop(move |external: &gpui::ExternalPaths, _, cx| {
+                            let dir = VfsUri::local(&ext_vol_path);
+                            ext_entity.update(cx, |workspace, cx| {
+                                workspace.drop_external_into_uri(external.paths(), dir, cx);
                             });
                         })
                         .on_click(move |_, window, cx| {
-                            let target = target.clone();
-                            entity.update(cx, |workspace, cx| {
+                            let target = vol_path.clone();
+                            nav_entity.update(cx, |workspace, cx| {
                                 let side = workspace.focused;
                                 workspace.pane(side).update(cx, |pane, cx| {
-                                    if is_file {
-                                        pane.reveal_file(&target, cx)
-                                    } else {
-                                        pane.navigate_to(VfsUri::local(&target), cx)
-                                    }
+                                    pane.navigate_to(VfsUri::local(&target), cx);
                                 });
                                 workspace.focus_pane(side, window, cx);
                             });
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(
+                                    svg()
+                                        .path(icons::DISK)
+                                        .w(px(14.0))
+                                        .h(px(14.0))
+                                        .flex_shrink_0()
+                                        .text_color(if active {
+                                            theme::accent()
+                                        } else {
+                                            theme::text_muted()
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .text_color(theme::text())
+                                        .child(volume.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .id(gpui::ElementId::Name(format!("eject-{vidx}").into()))
+                                        .px(px(4.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .text_size(px(10.0))
+                                        .text_color(theme::text_faint())
+                                        .hover(|h| {
+                                            h.bg(theme::glass_capsule_bg())
+                                                .text_color(theme::text())
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            let p = eject_path.clone();
+                                            let n = eject_name.clone();
+                                            eject_entity.update(cx, |workspace, cx| {
+                                                workspace.eject_volume(p, n, cx);
+                                            });
+                                        })
+                                        .child("⏏"),
+                                ),
+                        )
+                        .when(volume.total_bytes > 0, |this| {
+                            let fill_pct = (ratio * 100.0).clamp(2.0, 100.0);
+                            this.child(
+                                div()
+                                    .h(px(2.5))
+                                    .w_full()
+                                    .rounded_full()
+                                    .bg(theme::hairline())
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(gpui::relative(fill_pct / 100.0))
+                                            .rounded_full()
+                                            .bg(if ratio > 0.9 {
+                                                theme::red()
+                                            } else {
+                                                theme::accent()
+                                            }),
+                                    ),
+                            )
                         }),
                 );
-                index += 1;
             }
         }
 
@@ -2941,11 +4075,25 @@ impl Workspace {
                     .child(tr("Connections").to_uppercase()),
             );
             let here = self.focused_pane().read(cx).current_uri();
+            let mounted_ids: std::collections::HashSet<i64> = self
+                .mounts
+                .lock()
+                .map(|m| m.mounted_ids())
+                .unwrap_or_default();
             for connection in &self.connections {
                 let id = connection.id;
                 let active = here.connection_id.as_deref() == Some(&remote::uri_id(connection))
                     && !here.scheme.is_local();
+                let is_fuse_mounted = mounted_ids.contains(&id);
+                let proto_badge = match Kind::from_key(&connection.kind) {
+                    Some(Kind::Ssh) => "SFTP",
+                    Some(Kind::S3) => "S3",
+                    Some(Kind::WebDav) => "DAV",
+                    None => "",
+                };
                 let entity = cx.entity();
+                let drop_entity = cx.entity();
+                let ext_drop_entity = cx.entity();
                 list = list.child(
                     sidebar_row(
                         format!("connection-{id}"),
@@ -2953,12 +4101,113 @@ impl Workspace {
                         icons::GLOBE,
                         connection.name.clone(),
                     )
+                    .when(is_fuse_mounted, |d| {
+                        d.child(
+                            div()
+                                .size(px(6.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(theme::green()),
+                        )
+                    })
+                    .when(!proto_badge.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(4.5))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(theme::glass_capsule_bg())
+                                .text_size(px(9.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::text_faint())
+                                .child(proto_badge),
+                        )
+                    })
+                    .drag_over::<crate::drag::DragPayload>(|style, _, _, _| {
+                        style
+                            .bg(theme::accent_soft())
+                            .border_1()
+                            .border_color(theme::accent())
+                    })
+                    .drag_over::<gpui::ExternalPaths>(|style, _, _, _| {
+                        style
+                            .bg(theme::accent_soft())
+                            .border_1()
+                            .border_color(theme::accent())
+                    })
+                    .on_drop(move |payload: &crate::drag::DragPayload, window, cx| {
+                        let alt = window.modifiers().alt;
+                        drop_entity.update(cx, |workspace, cx| {
+                            workspace.drop_into_connection(id, &payload.uris, alt, cx);
+                        });
+                    })
+                    .on_drop(move |external: &gpui::ExternalPaths, _, cx| {
+                        ext_drop_entity.update(cx, |workspace, cx| {
+                            workspace.drop_external_into_connection(id, external.paths(), cx);
+                        });
+                    })
                     .on_click(move |_, window, cx| {
                         entity.update(cx, |workspace, cx| {
                             workspace.open_connection(id, window, cx)
                         });
                     }),
                 );
+            }
+        }
+
+        if !self.ssh_hosts.is_empty() {
+            let saved_names: std::collections::HashSet<&str> = self
+                .connections
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect();
+            let discovered: Vec<vfs_core::ssh_config::SshHostEntry> = self
+                .ssh_hosts
+                .iter()
+                .filter(|h| !saved_names.contains(h.alias.as_str()))
+                .cloned()
+                .collect();
+            if !discovered.is_empty() {
+                list = list.child(
+                    div()
+                        .px(px(9.0))
+                        .pt(px(14.0))
+                        .pb(px(4.0))
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::text_faint())
+                        .child("SSH CONFIG"),
+                );
+                let here = self.focused_pane().read(cx).current_uri();
+                for (sidx, host) in discovered.into_iter().enumerate() {
+                    let active = here.connection_id.as_deref()
+                        == Some(remote::ssh_config_uri_id(&host.alias).as_str())
+                        && !here.scheme.is_local();
+                    let alias = host.alias.clone();
+                    let entity = cx.entity();
+                    list = list.child(
+                        sidebar_row(format!("sshcfg-{sidx}"), active, icons::TERMINAL, alias)
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(4.5))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme::glass_capsule_bg())
+                                    .text_size(px(9.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_faint())
+                                    .child("SSH"),
+                            )
+                            .on_click(move |_, window, cx| {
+                                let entry = host.clone();
+                                entity.update(cx, |workspace, cx| {
+                                    workspace.open_ssh_host(entry, window, cx)
+                                });
+                            }),
+                    );
+                }
             }
         }
 
@@ -3241,44 +4490,6 @@ fn render_prompt(title: &str, input: Entity<TextInput>, cx: &mut Context<Workspa
                                 });
                             },
                         )),
-                ),
-        )
-        .into_any_element()
-}
-
-fn render_banner(message: &str) -> AnyElement {
-    div()
-        .absolute()
-        .bottom(px(28.))
-        .right(px(22.))
-        .child(
-            div()
-                .max_w(px(460.))
-                .px(px(14.0))
-                .py(px(9.0))
-                .rounded_full()
-                .bg(theme::popover_bg())
-                .border_1()
-                .border_color(theme::glass_rim_strong())
-                .shadow(theme::glass_shadow())
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .size(px(7.0))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(theme::accent()),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(12.5))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme::text())
-                        .child(message.to_string()),
                 ),
         )
         .into_any_element()

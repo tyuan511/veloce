@@ -217,12 +217,39 @@ pub fn validate_with(draft: &Draft, editing: bool) -> Result<String, String> {
 /// never be mistaken for one of the values a backend is opened with.
 pub const MOUNT_KEY: &str = "mount";
 
+/// Config key of the "allow writing to mounted folder" choice.
+pub const MOUNT_WRITABLE_KEY: &str = "mount_writable";
+
 /// Whether a stored connection asks to be mounted as a local folder.
 pub fn wants_mount(config: &str) -> bool {
     serde_json::from_str::<Value>(config)
         .ok()
         .and_then(|value| value.get(MOUNT_KEY).and_then(Value::as_bool))
         .unwrap_or(false)
+}
+
+/// Whether a mounted connection should allow writes (write-back staging).
+pub fn wants_writable_mount(config: &str) -> bool {
+    wants_mount(config)
+        && serde_json::from_str::<Value>(config)
+            .ok()
+            .and_then(|value| value.get(MOUNT_WRITABLE_KEY).and_then(Value::as_bool))
+            .unwrap_or(false)
+}
+
+/// Stamp `mount_writable` onto an already-validated JSON config string.
+pub fn with_mount_writable(config: &str, writable: bool) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(config) else {
+        return config.to_string();
+    };
+    if let Some(obj) = value.as_object_mut() {
+        if writable && obj.get(MOUNT_KEY).and_then(Value::as_bool) == Some(true) {
+            obj.insert(MOUNT_WRITABLE_KEY.to_string(), Value::Bool(true));
+        } else {
+            obj.remove(MOUNT_WRITABLE_KEY);
+        }
+    }
+    value.to_string()
 }
 
 /// The folder name a connection is mounted under: its own name, with the characters a
@@ -745,5 +772,18 @@ mod tests {
         assert_eq!(bucket(r#"{"region":"us-east-1"}"#), None);
         assert_eq!(bucket(r#"{"bucket":123}"#), None);
         assert_eq!(bucket("not json"), None);
+    }
+
+    #[test]
+    fn writable_mount_flag_requires_mount_and_round_trips() {
+        let ro = r#"{"host":"a","mount":true}"#;
+        assert!(!wants_writable_mount(ro));
+        let rw = with_mount_writable(ro, true);
+        assert!(wants_writable_mount(&rw));
+        let back = with_mount_writable(&rw, false);
+        assert!(!wants_writable_mount(&back));
+        // Without `mount: true`, `mount_writable` stays off.
+        let unmounted = with_mount_writable(r#"{"host":"a"}"#, true);
+        assert!(!wants_writable_mount(&unmounted));
     }
 }

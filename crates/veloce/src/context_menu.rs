@@ -26,6 +26,9 @@ pub enum MenuAction {
     /// Enter an application bundle like a folder.
     ShowPackageContents,
     OpenInTerminal,
+    OpenInEditor,
+    MultiRename,
+    CalculateDirSizes,
     Preview,
     Compress(CompressFormat),
     ExtractHere,
@@ -137,9 +140,11 @@ pub struct MenuContext {
     /// Whether the single selected item is starred; `None` when it cannot be (several
     /// items, or not on a local disk).
     pub favorite: Option<bool>,
-    /// The folder is on a server: rows that need local files (clipboard, shortcuts,
-    /// archives, terminal) are left out instead of doing nothing.
+    /// The folder is on a server: rows that need local files (shortcuts,
+    /// archives) are left out instead of doing nothing.
     pub remote: bool,
+    /// Whether "Open in Terminal" / "Open in Editor" work here (local or SFTP).
+    pub ssh_or_local: bool,
 }
 
 impl Default for MenuContext {
@@ -152,6 +157,7 @@ impl Default for MenuContext {
             open_with: OpenWith::Loading,
             favorite: None,
             remote: false,
+            ssh_or_local: true,
         }
     }
 }
@@ -387,16 +393,25 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext) -> Vec<MenuItem> {
     use MenuAction::*;
     match target {
         MenuTarget::Background => {
-            let mut items = vec![action(Refresh, tr("Refresh"), Some("⌘R"), true)];
-            if !ctx.remote {
-                items.push(MenuItem::Separator);
-                items.push(action(Paste, tr("Paste"), Some("⌘V"), ctx.can_paste));
-            }
+            let mut items = vec![
+                action(Refresh, tr("Refresh"), Some("⌘R"), true),
+                MenuItem::Separator,
+                action(Paste, tr("Paste"), Some("⌘V"), ctx.can_paste),
+            ];
             items.push(MenuItem::Separator);
             items.push(action(NewFolder, tr("New folder"), Some("⇧⌘N"), true));
             items.push(action(NewFile, tr("New file"), None, true));
-            if !ctx.remote {
+            if ctx.ssh_or_local {
                 items.push(action(OpenInTerminal, tr("Open in Terminal"), None, true));
+                items.push(action(OpenInEditor, tr("Open in Editor"), Some("⇧⌘E"), true));
+            }
+            if !ctx.remote {
+                items.push(action(
+                    CalculateDirSizes,
+                    tr("Calculate Folder Sizes"),
+                    Some("⌥⌘S"),
+                    true,
+                ));
             }
             items.push(MenuItem::Separator);
             items.extend([
@@ -439,18 +454,17 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext) -> Vec<MenuItem> {
                 items.push(action(Preview, tr("Preview"), Some("Space"), true));
             }
             items.push(MenuItem::Separator);
-            // The file clipboard holds local paths, so it cannot carry remote items;
-            // copy them to the other pane instead.
-            if !ctx.remote {
-                items.push(action(Cut, tr("Cut"), Some("⌘X"), true));
-                items.push(action(Copy, tr("Copy"), Some("⌘C"), true));
-                if folder {
-                    items.push(action(PasteInto, tr("Paste"), Some("⌘V"), ctx.can_paste));
-                }
+            items.push(action(Cut, tr("Cut"), Some("⌘X"), true));
+            items.push(action(Copy, tr("Copy"), Some("⌘C"), true));
+            if folder {
+                items.push(action(PasteInto, tr("Paste"), Some("⌘V"), ctx.can_paste));
             }
             items.push(action(CopyPath, tr("Copy as path"), Some("⇧⌘C"), true));
             items.push(MenuItem::Separator);
             items.push(action(Rename, tr("Rename"), Some("F2"), single));
+            if *count > 1 {
+                items.push(action(MultiRename, tr("Batch rename"), Some("⇧F2"), true));
+            }
             if !ctx.remote {
                 items.push(action(CreateShortcut, tr("Create shortcut"), None, true));
             }
@@ -477,8 +491,11 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext) -> Vec<MenuItem> {
             items.push(MenuItem::Separator);
             items.push(action(Delete, tr("Delete"), Some("Del"), true));
             items.push(MenuItem::Separator);
-            if folder && !ctx.remote {
+            if folder && ctx.ssh_or_local {
                 items.push(action(OpenInTerminal, tr("Open in Terminal"), None, true));
+            }
+            if ctx.ssh_or_local && (folder || single) {
+                items.push(action(OpenInEditor, tr("Open in Editor"), Some("⇧⌘E"), true));
             }
             items.push(action(Properties, tr("Properties"), Some("⌥↵"), single));
             items
@@ -574,15 +591,14 @@ mod tests {
     fn remote_menus_leave_out_rows_that_need_local_files() {
         let remote = MenuContext {
             remote: true,
+            ssh_or_local: false,
             ..ctx()
         };
         let local_only = [
-            MenuAction::Cut,
-            MenuAction::Copy,
-            MenuAction::PasteInto,
-            MenuAction::Paste,
             MenuAction::CreateShortcut,
             MenuAction::OpenInTerminal,
+            MenuAction::OpenInEditor,
+            MenuAction::CalculateDirSizes,
             MenuAction::ExtractHere,
             MenuAction::ExtractTo,
         ];
@@ -619,6 +635,27 @@ mod tests {
         ] {
             assert!(actions.contains(&kept), "{kept:?}");
         }
+
+        // SFTP remote folders unlock Open in Terminal and Open in Editor.
+        let sftp = MenuContext {
+            remote: true,
+            ssh_or_local: true,
+            ..ctx()
+        };
+        let sftp_actions: Vec<_> = flatten(&build_menu(&folder(), &sftp))
+            .into_iter()
+            .map(|a| a.action)
+            .collect();
+        assert!(sftp_actions.contains(&MenuAction::OpenInTerminal));
+        assert!(sftp_actions.contains(&MenuAction::OpenInEditor));
+        assert!(!sftp_actions.contains(&MenuAction::CreateShortcut));
+
+        // Multi-selection offers Batch rename.
+        let multi_actions: Vec<_> = flatten(&build_menu(&files(3), &ctx()))
+            .into_iter()
+            .map(|a| a.action)
+            .collect();
+        assert!(multi_actions.contains(&MenuAction::MultiRename));
     }
 
     #[test]

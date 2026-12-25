@@ -117,6 +117,10 @@ pub struct Services {
     pub tasks: Arc<TaskManager>,
     /// Saved per-folder views, and the queue for writing new ones.
     pub persist: Persist,
+    /// Stale-while-revalidate cache for remote directory listings.
+    pub remote_cache: Arc<vfs_core::remote_cache::RemoteDirCache>,
+    /// Cached recursive directory sizes keyed by `(path, mtime)`.
+    pub dir_sizes: Arc<vfs_core::dir_size::DirSizeCache>,
 }
 
 impl Services {
@@ -136,6 +140,8 @@ impl Services {
             registry: Arc::new(RwLock::new(ProviderRegistry::with_local())),
             tasks: Arc::new(TaskManager::with_defaults()),
             persist,
+            remote_cache: Arc::new(vfs_core::remote_cache::RemoteDirCache::default()),
+            dir_sizes: Arc::new(vfs_core::dir_size::DirSizeCache::default()),
         }
     }
 }
@@ -170,6 +176,9 @@ pub enum PaneEvent {
     TabsChanged,
     /// The cursor moved (by key or click), so the preview must follow.
     SelectionChanged,
+    /// User dropped items onto a row/folder/pane; workspace handles conflicts,
+    /// undo recording, and task-panel reveal uniformly.
+    DropOps(Vec<PasteOp>),
 }
 
 /// Active Finder-style rubber-band selection drag inside a pane.
@@ -221,13 +230,15 @@ pub struct Pane {
     columns_loading: HashSet<PathBuf>,
     column_scrolls: HashMap<PathBuf, UniformListScrollHandle>,
     columns_scrolled: HashSet<PathBuf>,
-    /// Files cut to the clipboard; drawn dimmed until pasted.
-    pub cut_paths: Vec<PathBuf>,
+    /// Files cut to the clipboard (local or remote); drawn dimmed until pasted.
+    pub cut_uris: Vec<VfsUri>,
     pub preview_open: bool,
     pub scroll: UniformListScrollHandle,
     pub services: Services,
     pub focus_handle: FocusHandle,
     pub loading: bool,
+    /// True while a remote SWR cache hit is being revalidated in the background.
+    pub revalidating: bool,
     pub error: Option<String>,
     pub filter_input: Entity<TextInput>,
     pub listed_from: Option<VfsUri>,
@@ -240,6 +251,15 @@ pub struct Pane {
     pending_focus: Option<VfsUri>,
     /// Active rubber-band drag selection, if the user is dragging on blank space.
     marquee: Option<MarqueeState>,
+    /// Spring-loaded folder hover state: `(target_dir, generation)`.
+    spring_folder: Option<(VfsUri, u64)>,
+    spring_gen: u64,
+    /// Git status for the current local directory (if inside a Git repository).
+    pub git_status: Option<vfs_core::git::GitDirStatus>,
+    git_gen: u64,
+    /// Computed recursive folder sizes for subdirectories in the current view.
+    pub dir_sizes: HashMap<PathBuf, u64>,
+    dir_size_cancel: Arc<AtomicBool>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -293,12 +313,13 @@ impl Pane {
             columns_loading: HashSet::new(),
             column_scrolls: HashMap::new(),
             columns_scrolled: HashSet::new(),
-            cut_paths: Vec::new(),
+            cut_uris: Vec::new(),
             preview_open: false,
             scroll: UniformListScrollHandle::new(),
             services,
             focus_handle: cx.focus_handle(),
             loading: false,
+            revalidating: false,
             error: None,
             filter_input,
             listed_from: None,
@@ -307,6 +328,12 @@ impl Pane {
             last_g: None,
             pending_focus: None,
             marquee: None,
+            spring_folder: None,
+            spring_gen: 0,
+            git_status: None,
+            git_gen: 0,
+            dir_sizes: HashMap::new(),
+            dir_size_cancel: Arc::new(AtomicBool::new(false)),
             _subscriptions: subscriptions,
         }
     }
@@ -326,29 +353,68 @@ impl Pane {
 
     // ---- listing ----------------------------------------------------------
 
-    /// Stream the current directory in. The first chunk paints, the rest appends.
+    /// Stream the current directory in. Local listings paint from the first
+    /// chunk; remote listings paint instantaneously from the SWR cache when
+    /// available and revalidate silently in the background (with one auto-retry
+    /// on transient network failure).
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.marquee = None;
         let uri = self.current_uri();
         self.listed_from = Some(uri.clone());
 
-        // Abandon the previous stream.
+        // Abandon the previous stream, git probe, and folder size scan.
         self.listing_token.store(true, Ordering::Relaxed);
         let token = Arc::new(AtomicBool::new(false));
         self.listing_token = token.clone();
+        self.dir_size_cancel.store(true, Ordering::Relaxed);
+        self.dir_sizes.clear();
+        self.refresh_git_status(&uri, cx);
 
-        self.loading = true;
         self.error = None;
-        // Drop the previous directory's rows immediately: an empty directory would
-        // otherwise keep showing them, since no chunk ever arrives to clear them.
-        self.listing.clear();
+        let is_remote = !uri.scheme.is_local();
+        let cached = if is_remote {
+            self.services.remote_cache.get(&uri)
+        } else {
+            None
+        };
+
+        let mut painted_from_cache = false;
+        if let Some(hit) = cached {
+            self.listing.clear();
+            self.listing
+                .extend_entries(hit.entries, &self.sort, &mut self.filter);
+            self.recompute_visible();
+            self.loading = false;
+            self.revalidating = true;
+            painted_from_cache = true;
+            self.refresh_status();
+            cx.emit(PaneEvent::ListingChanged);
+            cx.notify();
+        } else {
+            self.loading = true;
+            self.revalidating = false;
+            // Drop the previous directory's rows immediately: an empty directory would
+            // otherwise keep showing them, since no chunk ever arrives to clear them.
+            self.listing.clear();
+        }
 
         let provider = self.services.provider_for(&uri);
+        let remote_cache = self.services.remote_cache.clone();
+        let uri_for_cache = uri.clone();
         cx.spawn(async move |this, cx| {
-            let listed = match provider {
+            let mut listed = match &provider {
                 Ok(provider) => provider.list_stream(&uri).await,
-                Err(error) => Err(error),
+                Err(error) => Err(vfs_core::Error::Other(error.to_string())),
             };
+            // Single silent retry on transient remote network errors.
+            if listed.is_err() && is_remote && !token.load(Ordering::Relaxed) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(350))
+                    .await;
+                if let Ok(provider) = &provider {
+                    listed = provider.list_stream(&uri).await;
+                }
+            }
             let stream = match listed {
                 Ok(stream) => stream,
                 Err(error) => {
@@ -358,8 +424,13 @@ impl Pane {
                             return;
                         }
                         pane.loading = false;
-                        pane.error = Some(message);
-                        pane.listing.clear();
+                        pane.revalidating = false;
+                        if !painted_from_cache {
+                            pane.error = Some(message);
+                            pane.listing.clear();
+                        } else {
+                            cx.emit(PaneEvent::Notice(message));
+                        }
                         pane.refresh_status();
                         cx.emit(PaneEvent::ListingChanged);
                         cx.notify();
@@ -372,12 +443,21 @@ impl Pane {
             use futures::StreamExt as _;
             let mut stream = stream;
             let mut first = true;
+            let mut collected: Vec<FileEntry> = Vec::new();
             while let Some(chunk) = stream.next().await {
                 if token.load(Ordering::Relaxed) {
                     return;
                 }
                 match chunk {
                     Ok(chunk) => {
+                        if is_remote {
+                            collected.extend(chunk.iter().cloned());
+                        }
+                        // When already showing a cached snapshot, buffer until
+                        // stream completion to swap atomically without flicker.
+                        if painted_from_cache {
+                            continue;
+                        }
                         let first_chunk = first;
                         first = false;
                         this.update(cx, |pane, cx| {
@@ -399,7 +479,12 @@ impl Pane {
                         let message = error.to_string();
                         this.update(cx, |pane, cx| {
                             pane.loading = false;
-                            pane.error = Some(message);
+                            pane.revalidating = false;
+                            if !painted_from_cache {
+                                pane.error = Some(message);
+                            } else {
+                                cx.emit(PaneEvent::Notice(message));
+                            }
                             pane.refresh_status();
                             cx.emit(PaneEvent::ListingChanged);
                             cx.notify();
@@ -410,11 +495,25 @@ impl Pane {
                 }
             }
 
+            if is_remote {
+                remote_cache.put(uri_for_cache, collected.clone());
+            }
+
             this.update(cx, |pane, cx| {
                 if token.load(Ordering::Relaxed) {
                     return;
                 }
+                if painted_from_cache {
+                    let prev_cursor_uri = pane.cursor_entry().map(|e| e.uri.clone());
+                    pane.listing.clear();
+                    pane.listing
+                        .extend_entries(collected, &pane.sort, &mut pane.filter);
+                    if let Some(prev) = prev_cursor_uri {
+                        pane.listing.focus_uri(&prev);
+                    }
+                }
                 pane.loading = false;
+                pane.revalidating = false;
                 pane.recompute_visible();
                 // `h` remembers which folder it came from; restore the cursor onto it.
                 if let Some(target) = pane.pending_focus.take() {
@@ -803,7 +902,7 @@ impl Pane {
     }
 
     /// Keep the cursor visible. The icon grid scrolls by row, not by item.
-    fn scroll_to_cursor(&self) {
+    pub fn scroll_to_cursor(&self) {
         let position = self.listing.cursor;
         let row = match self.view {
             ViewMode::Icons => position / self.grid_cols.max(1),
@@ -870,8 +969,94 @@ impl Pane {
         cx.notify();
     }
 
-    /// Re-read the folder and drop cached side columns (they may be stale too).
+    /// Refresh lightweight Git branch & entry badges off the UI thread for local folders.
+    fn refresh_git_status(&mut self, uri: &VfsUri, cx: &mut Context<Self>) {
+        self.git_gen = self.git_gen.wrapping_add(1);
+        let gen_id = self.git_gen;
+        let Some(local_dir) = uri.as_local_path() else {
+            self.git_status = None;
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move { vfs_core::git::inspect_git_dir(&local_dir) })
+                .await;
+            this.update(cx, |pane, cx| {
+                if pane.git_gen == gen_id {
+                    pane.git_status = status;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Asynchronously compute recursive sizes for every local subfolder in the
+    /// current listing, painting incremental results and proportional row bars.
+    pub fn calculate_folder_sizes(&mut self, cx: &mut Context<Self>) {
+        self.dir_size_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.dir_size_cancel = cancel.clone();
+
+        let folders: Vec<(PathBuf, Option<std::time::SystemTime>)> = self
+            .listing
+            .entries
+            .iter()
+            .filter(|e| e.is_dir() && !is_app(e))
+            .filter_map(|e| e.uri.as_local_path().map(|p| (p, e.modified)))
+            .collect();
+        if folders.is_empty() {
+            return;
+        }
+        let cache = self.services.dir_sizes.clone();
+        cx.spawn(async move |this, cx| {
+            for (path, mtime) in folders {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let cached = cache.get(&path, mtime);
+                let bytes = match cached {
+                    Some(stats) => Some(stats.bytes),
+                    None => {
+                        let scan_path = path.clone();
+                        let scan_cancel = cancel.clone();
+                        let stats = cx
+                            .background_executor()
+                            .spawn(async move {
+                                vfs_core::dir_size::compute_dir_size(&scan_path, &scan_cancel)
+                            })
+                            .await;
+                        if let Some(s) = stats {
+                            cache.insert(path.clone(), mtime, s);
+                            Some(s.bytes)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(bytes) = bytes {
+                    let ok = this
+                        .update(cx, |pane, cx| {
+                            if !cancel.load(Ordering::Relaxed) {
+                                pane.dir_sizes.insert(path, bytes);
+                                cx.notify();
+                            }
+                        })
+                        .is_ok();
+                    if !ok {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Re-read the folder and drop cached side columns and SWR remote cache.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.services.remote_cache.invalidate(&self.current_uri());
         self.invalidate_columns();
         self.reload(cx);
     }
@@ -1334,27 +1519,252 @@ impl Pane {
         self.navigate_to(uri, cx);
     }
 
-    /// Run a planned paste. What happens to a name that already exists comes from
-    /// Settings (keep both by default, so nothing is silently overwritten).
-    pub fn apply_paste(&mut self, ops: Vec<PasteOp>, cx: &mut Context<Self>) {
-        let policy = cx.global::<AppSettings>().on_conflict.policy();
-        for op in ops {
-            match op {
+    /// Build the drag payload for `position`: drags the whole selection when the
+    /// dragged row is already selected, or just that item otherwise.
+    pub fn drag_payload_for(&self, position: usize) -> Option<crate::drag::DragPayload> {
+        let index = *self.listing.visible.get(position)?;
+        let entry = self.listing.entries.get(index)?;
+        if self.listing.selected.contains(&index) && self.listing.selected.len() > 1 {
+            let uris: Vec<VfsUri> = self
+                .selection_or_cursor()
+                .into_iter()
+                .map(|e| e.uri)
+                .collect();
+            Some(crate::drag::DragPayload::new(uris, false))
+        } else {
+            Some(crate::drag::DragPayload::new(
+                vec![entry.uri.clone()],
+                entry.is_dir(),
+            ))
+        }
+    }
+
+    /// Arm a Finder-style spring-loaded folder timer (600 ms). If the user keeps
+    /// hovering over `folder` during a drag, the pane navigates inside it.
+    pub fn schedule_spring_folder(&mut self, folder: VfsUri, cx: &mut Context<Self>) {
+        if self
+            .spring_folder
+            .as_ref()
+            .is_some_and(|(uri, _)| uri == &folder)
+        {
+            return;
+        }
+        self.spring_gen = self.spring_gen.wrapping_add(1);
+        let gen_id = self.spring_gen;
+        self.spring_folder = Some((folder.clone(), gen_id));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(600))
+                .await;
+            this.update(cx, |pane, cx| {
+                let still_armed = pane
+                    .spring_folder
+                    .as_ref()
+                    .is_some_and(|(uri, g)| *g == gen_id && uri == &folder);
+                if still_armed && cx.has_active_drag() {
+                    pane.spring_folder = None;
+                    pane.navigate_to(folder, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn cancel_spring_folder(&mut self) {
+        self.spring_folder = None;
+        self.spring_gen = self.spring_gen.wrapping_add(1);
+    }
+
+    /// Execute an internal drag-and-drop into `target_dir` by emitting planned
+    /// operations to the workspace (which handles conflicts, undo, and tasks).
+    pub fn apply_drop(
+        &mut self,
+        uris: &[VfsUri],
+        target_dir: &VfsUri,
+        alt_held: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.cancel_spring_folder();
+        let ops = crate::drag::plan_drop(uris, target_dir, alt_held);
+        if ops.is_empty() {
+            return false;
+        }
+        cx.emit(PaneEvent::DropOps(ops));
+        true
+    }
+
+    /// Execute a drop of external OS files (from Finder / desktop / browser)
+    /// into `target_dir` (local copy or remote upload) via the workspace.
+    pub fn apply_external_drop(
+        &mut self,
+        paths: &[PathBuf],
+        target_dir: &VfsUri,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.cancel_spring_folder();
+        let uris: Vec<VfsUri> = paths.iter().map(VfsUri::local).collect();
+        // External drops always copy so dragging from Finder/Desktop never
+        // unexpectedly removes the user's originals.
+        let ops = crate::drag::plan_drop(&uris, target_dir, true);
+        if ops.is_empty() {
+            return false;
+        }
+        cx.emit(PaneEvent::DropOps(ops));
+        true
+    }
+
+    /// Run already-resolved operations from the interactive conflict modal, each
+    /// with its chosen conflict policy.
+    pub fn apply_resolved_ops(
+        &mut self,
+        ops: Vec<crate::conflict::ResolvedOp>,
+        cx: &mut Context<Self>,
+    ) {
+        for resolved in ops {
+            let policy = resolved.policy;
+            match resolved.op {
                 PasteOp::Copy { from, to } => {
-                    self.services.tasks.copy(from, to, policy);
+                    if let (Some(src), Some(dst)) = (from.as_local_path(), to.as_local_path()) {
+                        self.services.tasks.copy(src, dst, policy);
+                    } else {
+                        self.services.tasks.transfer(
+                            from,
+                            to,
+                            self.services.registry.clone(),
+                            policy,
+                            false,
+                        );
+                    }
                 }
                 PasteOp::Move { from, to } => {
-                    self.services.tasks.move_path(from, to, policy);
+                    if let (Some(src), Some(dst)) = (from.as_local_path(), to.as_local_path()) {
+                        self.services.tasks.move_path(src, dst, policy);
+                    } else {
+                        self.services.tasks.transfer(
+                            from,
+                            to,
+                            self.services.registry.clone(),
+                            policy,
+                            true,
+                        );
+                    }
                 }
             }
         }
         self.reload_when_idle(cx);
     }
 
-    /// Which paths to draw dimmed (files waiting to be moved by a Paste).
-    pub fn set_cut_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if self.cut_paths != paths {
-            self.cut_paths = paths;
+    /// Run a planned paste across local and/or remote backends. What happens to a
+    /// name that already exists comes from Settings (keep both by default, so
+    /// nothing is silently overwritten).
+    pub fn apply_paste(&mut self, ops: Vec<PasteOp>, cx: &mut Context<Self>) {
+        let policy = cx.global::<AppSettings>().on_conflict.policy();
+        let mut any_remote = false;
+        for op in ops {
+            match op {
+                PasteOp::Copy { from, to } => {
+                    if let (Some(src), Some(dst)) = (from.as_local_path(), to.as_local_path()) {
+                        self.services.tasks.copy(src, dst, policy);
+                    } else {
+                        any_remote = true;
+                        self.services.tasks.transfer(
+                            from,
+                            to,
+                            self.services.registry.clone(),
+                            policy,
+                            false,
+                        );
+                    }
+                }
+                PasteOp::Move { from, to } => {
+                    if let (Some(src), Some(dst)) = (from.as_local_path(), to.as_local_path()) {
+                        self.services.tasks.move_path(src, dst, policy);
+                    } else {
+                        any_remote = true;
+                        self.services.tasks.transfer(
+                            from,
+                            to,
+                            self.services.registry.clone(),
+                            policy,
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+        let _ = any_remote;
+        self.reload_when_idle(cx);
+    }
+
+    /// Save raw PNG bytes from the system pasteboard as a timestamped screenshot
+    /// file in `dir` (works for both local folders and remote SFTP/S3/WebDAV).
+    pub fn paste_image_png(&mut self, dir: VfsUri, png: Vec<u8>, cx: &mut Context<Self>) {
+        let filename = crate::pasteboard::screenshot_filename(chrono::Local::now());
+        if let Some(local_dir) = dir.as_local_path() {
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let target = crate::pasteboard::unique_path_in_dir(&local_dir, &filename);
+                        std::fs::write(&target, &png).map_err(|error| {
+                            format!("Cannot save image {}: {error}", target.display())
+                        })?;
+                        Ok::<_, String>(target)
+                    })
+                    .await;
+                this.update(cx, |pane, cx| match result {
+                    Ok(saved) => {
+                        pane.pending_focus = Some(VfsUri::local(&saved));
+                        pane.reload(cx);
+                    }
+                    Err(message) => cx.emit(PaneEvent::Notice(message)),
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
+
+        let target = dir.join(&filename);
+        let provider = match self.services.provider_for(&target) {
+            Ok(provider) => provider,
+            Err(error) => {
+                cx.emit(PaneEvent::Notice(error.to_string()));
+                return;
+            }
+        };
+        let target_clone = target.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let len = png.len() as u64;
+                    let stream = Box::pin(futures::stream::once(async move {
+                        Ok(bytes::Bytes::from(png))
+                    }));
+                    provider
+                        .write_stream(&target_clone, stream, Some(len), None)
+                        .await
+                        .map_err(|error| error.to_string())
+                })
+                .await;
+            this.update(cx, |pane, cx| match result {
+                Ok(()) => {
+                    pane.pending_focus = Some(target);
+                    pane.reload(cx);
+                }
+                Err(message) => cx.emit(PaneEvent::Notice(message)),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Which URIs to draw dimmed (files waiting to be moved by a Paste).
+    pub fn set_cut_uris(&mut self, uris: Vec<VfsUri>, cx: &mut Context<Self>) {
+        if self.cut_uris != uris {
+            self.cut_uris = uris;
             cx.notify();
         }
     }
@@ -1548,11 +1958,34 @@ impl Pane {
         let status = self.render_status(self.show_folder_name);
         let entity = cx.entity();
         let blank_entity = entity.clone();
+        let drop_internal = entity.clone();
+        let drop_external = entity.clone();
+        let current_dir = self.current_uri();
+        let current_dir_ext = current_dir.clone();
         let body_area = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
+            .drag_over::<gpui::ExternalPaths>(|style, _, _, _| {
+                style
+                    .bg(theme::accent_soft())
+                    .border_1()
+                    .border_color(theme::accent())
+            })
+            .on_drop(move |payload: &crate::drag::DragPayload, window, cx| {
+                let alt = window.modifiers().alt;
+                let dir = current_dir.clone();
+                drop_internal.update(cx, |pane, cx| {
+                    pane.apply_drop(&payload.uris, &dir, alt, cx);
+                });
+            })
+            .on_drop(move |external: &gpui::ExternalPaths, _, cx| {
+                let dir = current_dir_ext.clone();
+                drop_external.update(cx, |pane, cx| {
+                    pane.apply_external_drop(external.paths(), &dir, cx);
+                });
+            })
             // Rows and icon hit targets stop propagation of left presses, so only
             // blank space reaches here and starts a rubber-band selection drag.
             .on_mouse_down(MouseButton::Left, move |event, _, cx| {
@@ -1604,6 +2037,14 @@ impl Pane {
                 .into_any_element(),
         };
 
+        let revalidating_bar = self.revalidating.then(|| {
+            div()
+                .h(px(2.0))
+                .w_full()
+                .flex_shrink_0()
+                .bg(theme::accent_soft())
+                .child(div().h_full().w(gpui::relative(0.45)).bg(theme::accent()))
+        });
         div()
             .flex()
             .flex_col()
@@ -1611,6 +2052,7 @@ impl Pane {
             .min_w_0()
             .h_full()
             .children(tabs)
+            .children(revalidating_bar)
             .children(filter_bar)
             .child(content)
             .child(status)
@@ -2003,11 +2445,28 @@ impl Pane {
                                 .get(position)
                                 .is_some_and(|index| selected.contains(index));
                             let is_cursor = Some(position) == cursor;
-                            let dimmed = !pane.cut_paths.is_empty()
-                                && entry
-                                    .uri
-                                    .as_local_path()
-                                    .is_some_and(|path| pane.cut_paths.contains(&path));
+                            let dimmed = !pane.cut_uris.is_empty()
+                                && pane.cut_uris.contains(&entry.uri);
+                            let git_state = pane
+                                .git_status
+                                .as_ref()
+                                .and_then(|gs| gs.entries.get(&entry.name).copied());
+                            let computed_dir_bytes = entry
+                                .uri
+                                .as_local_path()
+                                .and_then(|p| pane.dir_sizes.get(&p).copied());
+                            let max_dir_bytes = pane.dir_sizes.values().copied().max().unwrap_or(0);
+                            let size_ratio = computed_dir_bytes
+                                .map(|b| vfs_core::dir_size::size_bar_ratio(b, max_dir_bytes))
+                                .unwrap_or(0.0);
+                            let drag_payload = pane
+                                .drag_payload_for(position)
+                                .unwrap_or_else(|| {
+                                    crate::drag::DragPayload::new(
+                                        vec![entry.uri.clone()],
+                                        entry.is_dir(),
+                                    )
+                                });
                             rows.push(render_row(
                                 pane.side.index(),
                                 position,
@@ -2016,6 +2475,10 @@ impl Pane {
                                 is_selected || is_cursor,
                                 focused,
                                 dimmed,
+                                git_state,
+                                computed_dir_bytes,
+                                size_ratio,
+                                drag_payload,
                                 entity.clone(),
                             ));
                         }
@@ -2065,6 +2528,22 @@ impl Pane {
                 )
             })
             .child(div().truncate().min_w_0().child(self.status.clone()))
+            .when_some(self.git_status.as_ref(), |this, gs| {
+                let branch = if gs.dirty_count > 0 {
+                    format!("⎇ {} · {}", gs.branch, gs.dirty_count)
+                } else {
+                    format!("⎇ {}", gs.branch)
+                };
+                this.child(crate::ui_kit::pill_badge(
+                    branch,
+                    theme::glass_capsule_bg(),
+                    if gs.dirty_count > 0 {
+                        theme::amber()
+                    } else {
+                        theme::text_muted()
+                    },
+                ))
+            })
             .when(self.filter.is_active(), |this| {
                 this.child(crate::ui_kit::pill_badge(
                     trf("filter: {}", &[self.filter.query()]),
@@ -2091,14 +2570,34 @@ fn render_row(
     highlighted: bool,
     pane_focused: bool,
     dimmed: bool,
+    git_state: Option<vfs_core::git::GitFileState>,
+    computed_dir_bytes: Option<u64>,
+    size_ratio: f32,
+    drag_payload: crate::drag::DragPayload,
     entity: Entity<Pane>,
 ) -> AnyElement {
     let is_dir = entry.is_dir();
+    let is_drop_folder = is_dir && !is_app(entry);
+    let folder_uri = entry.uri.clone();
     let name = crate::open_with::display_name(&entry.name).to_string();
     let size = if is_dir && !is_app(entry) {
-        "--".to_string()
+        computed_dir_bytes
+            .map(format_size)
+            .unwrap_or_else(|| "--".to_string())
     } else {
         format_size(entry.size)
+    };
+    let git_ignored = git_state == Some(vfs_core::git::GitFileState::Ignored);
+    let git_dot_color = match git_state {
+        Some(vfs_core::git::GitFileState::Modified) => Some(theme::amber()),
+        Some(vfs_core::git::GitFileState::Added | vfs_core::git::GitFileState::Renamed) => {
+            Some(theme::green())
+        }
+        Some(vfs_core::git::GitFileState::Untracked) => Some(theme::accent()),
+        Some(vfs_core::git::GitFileState::Deleted | vfs_core::git::GitFileState::Conflicted) => {
+            Some(theme::red())
+        }
+        _ => None,
     };
     let modified = format_relative(entry.modified);
     let kind = crate::info::kind_label(entry);
@@ -2114,59 +2613,123 @@ fn render_row(
     let zebra = !highlighted && position % 2 == 1;
 
     let click_entity = entity.clone();
-    let right_entity = entity;
+    let right_entity = entity.clone();
+    let drop_entity = entity.clone();
+    let ext_drop_entity = entity.clone();
+    let spring_entity = entity;
 
     // Inset horizontal gutter so rows read as macOS rounded highlight bars.
+    let mut row = div()
+        .id(gpui::ElementId::Name(
+            format!("{side}-row-{position}").into(),
+        ))
+        .relative()
+        .flex()
+        .flex_row()
+        .items_center()
+        .size_full()
+        .px(px(4.0))
+        .rounded(px(7.0))
+        .overflow_hidden()
+        .cursor_pointer()
+        .when(dimmed, |this| this.opacity(0.5))
+        .when(!dimmed && git_ignored && !highlighted, |this| {
+            this.opacity(0.55)
+        })
+        .when(highlighted, |this| this.bg(highlight))
+        .when(zebra, |this| this.bg(theme::zebra_row()))
+        .when(on_accent, |this| this.text_color(gpui::white()))
+        .when(!on_accent, |this| this.text_color(theme::text()))
+        .hover(|this| {
+            if highlighted {
+                this
+            } else {
+                this.bg(theme::row_hover())
+            }
+        })
+        .on_drag(drag_payload, |payload, _, _, cx| {
+            cx.new(|_| crate::drag::DragBadge::new(payload.clone()))
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |event, _, cx| {
+            let shift = event.modifiers().shift;
+            let cmd = event.modifiers().platform;
+            let double = event.click_count() >= 2;
+            click_entity.update(cx, |pane, cx| {
+                if cmd && !double {
+                    pane.toggle_selection_position(position, cx);
+                } else {
+                    pane.set_cursor_position(position, shift, cx);
+                    if double {
+                        pane.activate_cursor(cx);
+                    }
+                }
+            });
+        })
+        .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+            // The list background also listens for right-clicks; the row
+            // owns this one.
+            cx.stop_propagation();
+            let at = event.position;
+            right_entity.update(cx, |pane, cx| pane.context_click(Some(position), at, cx));
+        });
+
+    if is_drop_folder {
+        let drop_uri = folder_uri.clone();
+        let ext_uri = folder_uri.clone();
+        let spring_uri = folder_uri;
+        row = row
+            .drag_over::<crate::drag::DragPayload>(|style, _, _, _| {
+                style
+                    .bg(theme::accent_soft())
+                    .border_1()
+                    .border_color(theme::accent())
+            })
+            .drag_over::<gpui::ExternalPaths>(|style, _, _, _| {
+                style
+                    .bg(theme::accent_soft())
+                    .border_1()
+                    .border_color(theme::accent())
+            })
+            .on_drag_move::<crate::drag::DragPayload>(move |event, _, cx| {
+                if event.bounds.contains(&event.event.position) {
+                    let uri = spring_uri.clone();
+                    spring_entity.update(cx, |pane, cx| pane.schedule_spring_folder(uri, cx));
+                }
+            })
+            .on_drop(move |payload: &crate::drag::DragPayload, window, cx| {
+                cx.stop_propagation();
+                let alt = window.modifiers().alt;
+                let dir = drop_uri.clone();
+                drop_entity.update(cx, |pane, cx| {
+                    pane.apply_drop(&payload.uris, &dir, alt, cx);
+                });
+            })
+            .on_drop(move |external: &gpui::ExternalPaths, _, cx| {
+                cx.stop_propagation();
+                let dir = ext_uri.clone();
+                ext_drop_entity.update(cx, |pane, cx| {
+                    pane.apply_external_drop(external.paths(), &dir, cx);
+                });
+            });
+    }
+
     div()
         .w_full()
         .h(px(theme::row_height()))
         .px(px(6.0))
         .child(
-            div()
-                .id(gpui::ElementId::Name(
-                    format!("{side}-row-{position}").into(),
-                ))
-                .flex()
-                .flex_row()
-                .items_center()
-                .size_full()
-                .px(px(4.0))
-                .rounded(px(7.0))
-                .cursor_pointer()
-                .when(dimmed, |this| this.opacity(0.5))
-                .when(highlighted, |this| this.bg(highlight))
-                .when(zebra, |this| this.bg(theme::zebra_row()))
-                .when(on_accent, |this| this.text_color(gpui::white()))
-                .when(!on_accent, |this| this.text_color(theme::text()))
-                .hover(|this| {
-                    if highlighted {
-                        this
-                    } else {
-                        this.bg(theme::row_hover())
-                    }
-                })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |event, _, cx| {
-                    let shift = event.modifiers().shift;
-                    let cmd = event.modifiers().platform;
-                    let double = event.click_count() >= 2;
-                    click_entity.update(cx, |pane, cx| {
-                        if cmd && !double {
-                            pane.toggle_selection_position(position, cx);
-                        } else {
-                            pane.set_cursor_position(position, shift, cx);
-                            if double {
-                                pane.activate_cursor(cx);
-                            }
-                        }
-                    });
-                })
-                .on_mouse_down(MouseButton::Right, move |event, _, cx| {
-                    // The list background also listens for right-clicks; the row
-                    // owns this one.
-                    cx.stop_propagation();
-                    let at = event.position;
-                    right_entity.update(cx, |pane, cx| pane.context_click(Some(position), at, cx));
+            row
+                .when(size_ratio > 0.01 && !highlighted, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(gpui::relative(size_ratio))
+                            .bg(theme::with_alpha(theme::accent(), 0.09)),
+                    )
                 })
                 .child(
                     div()
@@ -2182,10 +2745,27 @@ fn render_row(
                         .flex_1()
                         .min_w_0()
                         .pl(px(6.0))
-                        .text_size(px(13.0))
-                        .when(on_accent, |d| d.font_weight(gpui::FontWeight::MEDIUM))
-                        .truncate()
-                        .child(name),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(13.0))
+                                .when(on_accent, |d| d.font_weight(gpui::FontWeight::MEDIUM))
+                                .truncate()
+                                .child(name),
+                        )
+                        .when_some(git_dot_color, |this, color| {
+                            this.child(
+                                div()
+                                    .size(px(5.5))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(if on_accent { gpui::white() } else { color }),
+                            )
+                        }),
                 )
                 .child(
                     div()

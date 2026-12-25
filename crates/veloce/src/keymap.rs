@@ -145,6 +145,12 @@ pub const COMMANDS: &[Command] = &[
         &["delete"],
     ),
     cmd("Files", "Properties", "Properties", &["alt-enter"]),
+    cmd("Files", "UndoAction", "Undo", &["cmd-z"]),
+    cmd("Files", "MultiRename", "Batch rename", &["shift-f2", "cmd-alt-r"]),
+    cmd("Files", "CompareSync", "Compare & sync panes", &["cmd-shift-d"]),
+    cmd("Files", "CalculateDirSizes", "Calculate folder sizes", &["cmd-alt-s"]),
+    cmd("Files", "OpenInEditor", "Open in editor", &["cmd-shift-e"]),
+    cmd("View", "NativeQuickLook", "Native Quick Look", &["shift-space"]),
 ];
 
 /// Keys that always keep their meaning: no command may take them and they are not

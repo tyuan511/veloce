@@ -106,6 +106,24 @@ impl TaskPanel {
         self.refresh(cx);
     }
 
+    pub fn pause(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.tasks.pause(id);
+        self.refresh(cx);
+    }
+
+    pub fn resume(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.tasks.resume(id);
+        self.start_ticking(cx);
+        self.refresh(cx);
+    }
+
+    pub fn retry(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.tasks.retry(id) {
+            self.start_ticking(cx);
+            self.refresh(cx);
+        }
+    }
+
     pub fn clear_finished(&mut self, cx: &mut Context<Self>) {
         self.tasks.clear_finished();
         self.refresh(cx);
@@ -230,6 +248,7 @@ fn render_task(task: &TaskSnapshot, entity: gpui::Entity<TaskPanel>) -> AnyEleme
     let (state_color, state_label) = match &task.state {
         TaskState::Queued => (theme::text_faint(), tr("queued").to_string()),
         TaskState::Running => (theme::accent(), tr("running").to_string()),
+        TaskState::Paused => (theme::amber(), tr("paused").to_string()),
         TaskState::Done => (theme::green(), tr("done").to_string()),
         TaskState::Cancelled => (theme::text_faint(), tr("cancelled").to_string()),
         TaskState::Failed(message) => (theme::red(), message.clone()),
@@ -241,8 +260,13 @@ fn render_task(task: &TaskSnapshot, entity: gpui::Entity<TaskPanel>) -> AnyEleme
                 .speed_bps
                 .map(|bps| format!("{}/s", format_size(bps as u64)))
                 .unwrap_or_default();
+            let eta = (!task.is_terminal())
+                .then(|| task.eta_secs().map(vfs_core::ops::format_eta))
+                .flatten()
+                .map(|s| format!(" · ~{s}"))
+                .unwrap_or_default();
             format!(
-                "{} / {} · {:.0}%{}",
+                "{} / {} · {:.0}%{}{}",
                 format_size(task.done_bytes),
                 format_size(task.total_bytes),
                 progress * 100.0,
@@ -250,13 +274,85 @@ fn render_task(task: &TaskSnapshot, entity: gpui::Entity<TaskPanel>) -> AnyEleme
                     String::new()
                 } else {
                     format!(" · {speed}")
-                }
+                },
+                eta,
             )
         }
         None => state_label.clone(),
     };
 
     let task_id = task.id;
+    let pause_resume_button = match task.state {
+        TaskState::Running => {
+            let entity = entity.clone();
+            Some(
+                div()
+                    .id(gpui::ElementId::Name(format!("task-pause-{task_id}").into()))
+                    .px(px(6.0))
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_size(px(10.5))
+                    .text_color(theme::text_muted())
+                    .hover(|this| this.bg(theme::glass_hover_pill()).text_color(theme::text()))
+                    .on_click(move |_, _, cx| {
+                        entity.update(cx, |panel, cx| panel.pause(task_id, cx));
+                    })
+                    .child("⏸"),
+            )
+        }
+        TaskState::Paused => {
+            let entity = entity.clone();
+            Some(
+                div()
+                    .id(gpui::ElementId::Name(
+                        format!("task-resume-{task_id}").into(),
+                    ))
+                    .px(px(6.0))
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_size(px(10.5))
+                    .text_color(theme::accent())
+                    .hover(|this| this.bg(theme::accent_soft()))
+                    .on_click(move |_, _, cx| {
+                        entity.update(cx, |panel, cx| panel.resume(task_id, cx));
+                    })
+                    .child("▶"),
+            )
+        }
+        _ => None,
+    };
+
+    let retry_button = matches!(task.state, TaskState::Failed(_) | TaskState::Cancelled).then(|| {
+        let entity = entity.clone();
+        div()
+            .id(gpui::ElementId::Name(format!("task-retry-{task_id}").into()))
+            .px(px(7.0))
+            .h(px(20.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(theme::glass_capsule_bg())
+            .border_1()
+            .border_color(theme::glass_rim())
+            .cursor_pointer()
+            .text_size(px(10.5))
+            .text_color(theme::text_muted())
+            .hover(|this| this.bg(theme::accent_soft()).text_color(theme::accent()))
+            .on_click(move |_, _, cx| {
+                entity.update(cx, |panel, cx| panel.retry(task_id, cx));
+            })
+            .child(tr("Retry"))
+    });
+
     let cancel_button = (!task.is_terminal()).then(|| {
         let entity = entity.clone();
         div()
@@ -308,6 +404,8 @@ fn render_task(task: &TaskSnapshot, entity: gpui::Entity<TaskPanel>) -> AnyEleme
                         .flex_1()
                         .child(format!("{} {}", task.kind.verb(), task.label)),
                 )
+                .children(pause_resume_button)
+                .children(retry_button)
                 .children(cancel_button),
         )
         .child(
