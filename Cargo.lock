@@ -7438,7 +7438,7 @@ dependencies = [
 
 [[package]]
 name = "veloce"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
@@ -7491,7 +7491,7 @@ dependencies = [
 
 [[package]]
 name = "veloce-mount"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "futures",
@@ -7502,7 +7502,7 @@ dependencies = [
 
 [[package]]
 name = "veloce-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dirs 6.0.0",
  "rusqlite",
@@ -7517,7 +7517,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vfs-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
