@@ -24,10 +24,62 @@ use crate::{
 /// record so the panel sees live progress.
 pub trait TransferSink: Send + Sync {
     fn cancelled(&self) -> bool;
+    /// Block while the task is paused; returns immediately when resumed or cancelled.
+    fn wait_if_paused(&self) {}
     /// Called once, after the source tree has been measured.
     fn add_total(&self, bytes: u64, files: u64);
     fn add_done(&self, bytes: u64);
     fn file_done(&self);
+}
+
+/// Hidden staging file path used for resumable downloads into local folders,
+/// fingerprinted with the source's `(size, mtime)` so an updated remote file
+/// never resumes from stale partial bytes.
+pub fn part_file_path_for(
+    target: &std::path::Path,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+) -> std::path::PathBuf {
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download");
+    let mtime_secs = modified
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let part_name = format!(".{file_name}.{size}-{mtime_secs}.veloce.part");
+    match target.parent() {
+        Some(parent) => parent.join(part_name),
+        None => std::path::PathBuf::from(part_name),
+    }
+}
+
+/// Remove any leftover `.veloce.part` files belonging to `target` from older
+/// versions of the remote file.
+fn cleanup_stale_parts(target: &std::path::Path, keep: &std::path::Path) {
+    let Some(parent) = target.parent() else {
+        return;
+    };
+    let Some(file_name) = target.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let prefix = format!(".{file_name}.");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep {
+            continue;
+        }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && name.starts_with(&prefix)
+            && name.ends_with(".veloce.part")
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 /// `report.txt` + 2 -> `report 2.txt`; a leading dot is part of the name, so
@@ -98,6 +150,7 @@ struct FileJob {
     from: VfsUri,
     to: VfsUri,
     size: u64,
+    modified: Option<std::time::SystemTime>,
 }
 
 /// Everything under `root`, parents before children.
@@ -126,6 +179,7 @@ async fn walk(
                         from: entry.uri.clone(),
                         to: destination,
                         size: entry.size,
+                        modified: entry.modified,
                     });
                 }
             }
@@ -140,10 +194,19 @@ async fn copy_file(
     job: &FileJob,
     sink: &Arc<dyn TransferSink>,
 ) -> Result<()> {
+    // Resumable download path when pulling a remote file onto the local disk.
+    if !job.from.scheme.is_local()
+        && let Some(local_dst) = job.to.as_local_path()
+    {
+        return download_resumable(source, &job.from, &local_dst, job.size, job.modified, sink)
+            .await;
+    }
+
     let stream = source.read_stream(&job.from, 0, None).await?;
     let watcher = sink.clone();
     let stream = stream
         .map(move |chunk| {
+            watcher.wait_if_paused();
             if watcher.cancelled() {
                 Err(Error::Cancelled)
             } else {
@@ -164,6 +227,69 @@ async fn copy_file(
     destination
         .write_stream(&job.to, stream, Some(job.size), Some(progress))
         .await
+}
+
+/// Download `from` to `local_dst` via a fingerprinted `.veloce.part` staging
+/// file so an interrupted transfer resumes cleanly while a modified remote file
+/// never splices stale bytes.
+async fn download_resumable(
+    source: &dyn VfsProvider,
+    from: &VfsUri,
+    local_dst: &std::path::Path,
+    expected_size: u64,
+    source_modified: Option<std::time::SystemTime>,
+    sink: &Arc<dyn TransferSink>,
+) -> Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+
+    if let Some(parent) = local_dst.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| Error::io(format!("create {}", parent.display()), e))?;
+    }
+    let part = part_file_path_for(local_dst, expected_size, source_modified);
+    cleanup_stale_parts(local_dst, &part);
+    let mut offset = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    if offset > expected_size {
+        offset = 0;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(offset == 0)
+        .open(&part)
+        .map_err(|e| Error::io(format!("open {}", part.display()), e))?;
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| Error::io(format!("seek {}", part.display()), e))?;
+        sink.add_done(offset);
+    }
+
+    if offset < expected_size || expected_size == 0 {
+        let mut stream = source.read_stream(from, offset, None).await?;
+        while let Some(chunk) = stream.next().await {
+            sink.wait_if_paused();
+            if sink.cancelled() {
+                let _ = file.flush();
+                return Err(Error::Cancelled);
+            }
+            let bytes = chunk?;
+            if !bytes.is_empty() {
+                file.write_all(&bytes)
+                    .map_err(|e| Error::io(format!("write {}", part.display()), e))?;
+                sink.add_done(bytes.len() as u64);
+            }
+        }
+    }
+    file.flush()
+        .map_err(|e| Error::io(format!("flush {}", part.display()), e))?;
+    drop(file);
+    std::fs::rename(&part, local_dst).map_err(|e| {
+        Error::io(
+            format!("finalize {} → {}", part.display(), local_dst.display()),
+            e,
+        )
+    })?;
+    Ok(())
 }
 
 /// Copy `source` (a file or a whole tree) to `target`; with `remove_source`, move it.
@@ -207,6 +333,7 @@ pub async fn transfer(
                 from: source.clone(),
                 to: target.clone(),
                 size: root.size,
+                modified: root.modified,
             }],
         )
     };
@@ -551,5 +678,56 @@ mod tests {
         );
         assert!(matches!(result, Err(Error::NotFound { .. })));
         assert!(!dir.path().join("nope").exists());
+    }
+
+    #[test]
+    fn resumable_download_continues_from_matching_fingerprint_and_ignores_stale_part() {
+        let dav = remote();
+        let dir = tempfile::tempdir().unwrap();
+        let payload = b"0123456789abcdefghij";
+        let remote_file = remote_uri("/resume.bin");
+        let stream = Box::pin(futures::stream::once(async move {
+            Ok(bytes::Bytes::from_static(payload))
+        }));
+        block_on(dav.write_stream(&remote_file, stream, Some(payload.len() as u64), None))
+            .unwrap();
+
+        let meta = block_on(dav.stat(&remote_file)).unwrap();
+        let local_dst = dir.path().join("resume.bin");
+        let part = part_file_path_for(&local_dst, meta.size, meta.modified);
+        // Also drop an outdated part file from a different version/size.
+        let stale_part = part_file_path_for(&local_dst, 999, None);
+        std::fs::write(&stale_part, b"CORRUPTED_OLD_DATA").unwrap();
+        // Matching fingerprint part has the first 10 bytes.
+        std::fs::write(&part, &payload[..10]).unwrap();
+
+        let (result, _) = run(
+            &dav,
+            &LocalProvider::new(),
+            &remote_file,
+            &VfsUri::local(&local_dst),
+            ConflictPolicy::Overwrite,
+            false,
+        );
+        result.unwrap();
+        assert!(!part.exists(), "part file is finalized away");
+        assert!(!stale_part.exists(), "stale part from older version is cleaned up");
+        assert_eq!(std::fs::read(&local_dst).unwrap(), payload);
+
+        // Now verify stale-only part is NEVER spliced into a fresh download.
+        let local_dst2 = dir.path().join("fresh.bin");
+        let wrong_part = part_file_path_for(&local_dst2, meta.size + 1, meta.modified);
+        std::fs::write(&wrong_part, b"STALE_PREFIX").unwrap();
+        let (result2, _) = run(
+            &dav,
+            &LocalProvider::new(),
+            &remote_file,
+            &VfsUri::local(&local_dst2),
+            ConflictPolicy::Overwrite,
+            false,
+        );
+        result2.unwrap();
+        assert!(!wrong_part.exists());
+        assert_eq!(std::fs::read(&local_dst2).unwrap(), payload);
     }
 }

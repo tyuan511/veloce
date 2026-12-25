@@ -11,15 +11,22 @@
 //! - [`TaskManager`]: background transfer queue with progress, cancellation and byte accounting.
 
 pub mod archive;
+pub mod aws_config;
+pub mod dir_size;
 pub mod entry;
 pub mod error;
 pub mod filter;
+pub mod git;
 pub mod local;
 pub mod mountfs;
+pub mod multi_rename;
 pub mod ops;
 pub mod provider;
 pub mod remote;
+pub mod remote_cache;
 pub mod search;
+pub mod ssh_config;
+pub mod sync;
 pub mod transfer;
 pub mod uri;
 pub mod watch;

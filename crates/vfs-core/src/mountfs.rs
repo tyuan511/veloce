@@ -32,25 +32,39 @@ pub struct Node {
 
 impl Node {
     pub fn dir() -> Self {
+        Self::dir_with_mode(false)
+    }
+
+    pub fn dir_with_mode(writable: bool) -> Self {
         Self {
             kind: NodeKind::Dir,
             size: 0,
             mtime: SystemTime::UNIX_EPOCH,
-            perm: 0o555,
+            perm: if writable { 0o755 } else { 0o555 },
         }
     }
 
     pub fn from_entry(entry: &FileEntry) -> Self {
+        Self::from_entry_with_mode(entry, false)
+    }
+
+    pub fn from_entry_with_mode(entry: &FileEntry, writable: bool) -> Self {
         let kind = if entry.kind == FileKind::Directory {
             NodeKind::Dir
         } else {
             NodeKind::File
         };
+        let perm = match (kind, writable) {
+            (NodeKind::Dir, false) => 0o555,
+            (NodeKind::Dir, true) => 0o755,
+            (NodeKind::File, false) => 0o444,
+            (NodeKind::File, true) => 0o644,
+        };
         Self {
             kind,
             size: if kind == NodeKind::Dir { 0 } else { entry.size },
             mtime: entry.modified.unwrap_or(SystemTime::UNIX_EPOCH),
-            perm: if kind == NodeKind::Dir { 0o555 } else { 0o444 },
+            perm,
         }
     }
 

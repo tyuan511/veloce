@@ -11,7 +11,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -61,6 +61,7 @@ impl TaskKind {
 pub enum TaskState {
     Queued,
     Running,
+    Paused,
     Done,
     Failed(String),
     Cancelled,
@@ -78,6 +79,7 @@ impl TaskState {
         match self {
             TaskState::Queued => "Queued",
             TaskState::Running => "Running",
+            TaskState::Paused => "Paused",
             TaskState::Done => "Done",
             TaskState::Failed(_) => "Failed",
             TaskState::Cancelled => "Cancelled",
@@ -127,6 +129,31 @@ impl TaskSnapshot {
     pub fn is_terminal(&self) -> bool {
         self.state.is_terminal()
     }
+
+    /// Estimated seconds remaining based on average throughput.
+    pub fn eta_secs(&self) -> Option<f64> {
+        let bps = self.speed_bps?;
+        if bps <= 0.0 || self.total_bytes <= self.done_bytes {
+            return None;
+        }
+        let remaining = (self.total_bytes - self.done_bytes) as f64;
+        Some(remaining / bps)
+    }
+}
+
+/// Format an ETA in seconds into a compact human string (`8s`, `2m 14s`, `1h 5m`).
+pub fn format_eta(secs: f64) -> String {
+    let total = secs.max(1.0).round() as u64;
+    let hours = total / 3600;
+    let mins = (total % 3600) / 60;
+    let rem = total % 60;
+    if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else if mins > 0 {
+        format!("{mins}m {rem}s")
+    } else {
+        format!("{rem}s")
+    }
 }
 
 struct TaskRecord {
@@ -140,6 +167,8 @@ struct TaskRecord {
     files_total: AtomicU64,
     files_done: AtomicU64,
     cancel: AtomicBool,
+    paused: AtomicBool,
+    pause_gate: (Mutex<bool>, Condvar),
     state: Mutex<TaskState>,
     started: Mutex<Option<Instant>>,
     finished: Mutex<Option<Instant>>,
@@ -182,6 +211,8 @@ impl TaskRecord {
             files_total: AtomicU64::new(0),
             files_done: AtomicU64::new(0),
             cancel: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            pause_gate: (Mutex::new(false), Condvar::new()),
             state: Mutex::new(TaskState::Queued),
             started: Mutex::new(None),
             finished: Mutex::new(None),
@@ -190,6 +221,17 @@ impl TaskRecord {
 
     fn set_state(&self, state: TaskState) {
         *self.state.lock().unwrap() = state;
+    }
+
+    fn wait_if_paused(&self) {
+        if !self.paused.load(Ordering::Relaxed) {
+            return;
+        }
+        let (lock, cvar) = &self.pause_gate;
+        let mut is_paused = lock.lock().unwrap();
+        while *is_paused && !self.cancel.load(Ordering::Relaxed) {
+            is_paused = cvar.wait(is_paused).unwrap();
+        }
     }
 
     fn snapshot(&self) -> TaskSnapshot {
@@ -232,6 +274,9 @@ struct RecordSink(Arc<TaskRecord>);
 impl TransferSink for RecordSink {
     fn cancelled(&self) -> bool {
         self.0.cancel.load(Ordering::Relaxed)
+    }
+    fn wait_if_paused(&self) {
+        self.0.wait_if_paused();
     }
     fn add_total(&self, bytes: u64, files: u64) {
         self.0.total_bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -483,6 +528,43 @@ impl TaskManager {
         )
     }
 
+    /// Execute a batch of `(from, to)` renames sequentially in one worker task,
+    /// using two-phase staging whenever targets overlap sources (chains/swaps).
+    pub fn batch_rename(
+        &self,
+        pairs: Vec<(VfsUri, VfsUri)>,
+        registry: Arc<std::sync::RwLock<ProviderRegistry>>,
+    ) -> u64 {
+        let count = pairs.len();
+        let mut record = self.next_record(TaskKind::Rename, None, None);
+        record.label = format!("{count} item(s)");
+        self.enqueue(
+            record,
+            Arc::new(move |task| {
+                let steps = crate::multi_rename::plan_two_phase_renames(&pairs);
+                task.total_bytes.store(steps.len() as u64, Ordering::Relaxed);
+                task.files_total.store(steps.len() as u64, Ordering::Relaxed);
+                for (from, to) in steps {
+                    check_cancel(task)?;
+                    if let (Some(src), Some(dst)) = (from.as_local_path(), to.as_local_path()) {
+                        fs::rename(&src, &dst).map_err(|e| {
+                            Error::io(format!("rename {} → {}", src.display(), dst.display()), e)
+                        })?;
+                    } else {
+                        let provider = registry
+                            .read()
+                            .map_err(|_| Error::Other("provider registry is poisoned".into()))?
+                            .for_uri(&from)?;
+                        futures::executor::block_on(provider.rename(&from, &to))?;
+                    }
+                    task.done_bytes.fetch_add(1, Ordering::Relaxed);
+                    task.files_done.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            }),
+        )
+    }
+
     /// Ask a queued or running task to stop. Its state becomes `Cancelled`.
     pub fn cancel(&self, id: u64) -> bool {
         let record = self.shared.index.lock().unwrap().get(&id).cloned();
@@ -490,10 +572,82 @@ impl TaskManager {
             return false;
         };
         record.cancel.store(true, Ordering::Relaxed);
-        if matches!(*record.state.lock().unwrap(), TaskState::Queued) {
+        record.paused.store(false, Ordering::Relaxed);
+        {
+            let (lock, cvar) = &record.pause_gate;
+            *lock.lock().unwrap() = false;
+            cvar.notify_all();
+        }
+        if matches!(
+            *record.state.lock().unwrap(),
+            TaskState::Queued | TaskState::Paused
+        ) {
             record.set_state(TaskState::Cancelled);
         }
         true
+    }
+
+    /// Pause a running task at the next chunk boundary.
+    pub fn pause(&self, id: u64) -> bool {
+        let record = self.shared.index.lock().unwrap().get(&id).cloned();
+        let Some(record) = record else {
+            return false;
+        };
+        let mut state = record.state.lock().unwrap();
+        if !matches!(*state, TaskState::Running) {
+            return false;
+        }
+        record.paused.store(true, Ordering::Relaxed);
+        *record.pause_gate.0.lock().unwrap() = true;
+        *state = TaskState::Paused;
+        true
+    }
+
+    /// Resume a paused task.
+    pub fn resume(&self, id: u64) -> bool {
+        let record = self.shared.index.lock().unwrap().get(&id).cloned();
+        let Some(record) = record else {
+            return false;
+        };
+        let mut state = record.state.lock().unwrap();
+        if !matches!(*state, TaskState::Paused) {
+            return false;
+        }
+        record.paused.store(false, Ordering::Relaxed);
+        {
+            let (lock, cvar) = &record.pause_gate;
+            *lock.lock().unwrap() = false;
+            cvar.notify_all();
+        }
+        *state = TaskState::Running;
+        true
+    }
+
+    /// Re-enqueue a failed or cancelled task using its original job closure.
+    pub fn retry(&self, id: u64) -> bool {
+        let record = self.shared.index.lock().unwrap().get(&id).cloned();
+        let Some(record) = record else {
+            return false;
+        };
+        if !self.jobs.lock().unwrap().contains_key(&id) {
+            return false;
+        }
+        let mut state = record.state.lock().unwrap();
+        if !matches!(*state, TaskState::Failed(_) | TaskState::Cancelled) {
+            return false;
+        }
+        record.cancel.store(false, Ordering::Relaxed);
+        record.paused.store(false, Ordering::Relaxed);
+        *record.pause_gate.0.lock().unwrap() = false;
+        record.total_bytes.store(0, Ordering::Relaxed);
+        record.done_bytes.store(0, Ordering::Relaxed);
+        record.files_total.store(0, Ordering::Relaxed);
+        record.files_done.store(0, Ordering::Relaxed);
+        *record.started.lock().unwrap() = None;
+        *record.finished.lock().unwrap() = None;
+        *state = TaskState::Queued;
+        drop(state);
+        self.shared.queue.send(record).is_ok()
     }
 
     /// Drop finished tasks from the panel.
@@ -605,6 +759,7 @@ pub fn measure_tree(path: &Path) -> (u64, u64) {
 }
 
 fn check_cancel(task: &TaskRecord) -> Result<()> {
+    task.wait_if_paused();
     if task.cancel.load(Ordering::Relaxed) {
         Err(Error::Cancelled)
     } else {
@@ -1275,5 +1430,87 @@ mod naming_tests {
             shortcut_path(&dir.path().join("photo.png")),
             dir.path().join("photo - Shortcut.png")
         );
+    }
+
+    #[test]
+    fn formats_eta_across_seconds_minutes_and_hours() {
+        assert_eq!(format_eta(0.2), "1s");
+        assert_eq!(format_eta(42.0), "42s");
+        assert_eq!(format_eta(134.0), "2m 14s");
+        assert_eq!(format_eta(3900.0), "1h 5m");
+    }
+
+    #[test]
+    fn retries_a_failed_task_once_the_source_appears() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("later.txt");
+        let dst = dir.path().join("copy.txt");
+        let manager = TaskManager::new(1);
+        let id = manager.copy(src.clone(), dst.clone(), ConflictPolicy::Overwrite);
+        manager.wait_idle();
+        assert!(matches!(
+            manager.snapshots()[0].state,
+            TaskState::Failed(_)
+        ));
+
+        fs::write(&src, b"hello retry").unwrap();
+        assert!(manager.retry(id));
+        manager.wait_idle();
+        assert_eq!(manager.snapshots()[0].state, TaskState::Done);
+        assert_eq!(fs::read(&dst).unwrap(), b"hello retry");
+    }
+
+    #[test]
+    fn retrying_a_transfer_resets_totals_instead_of_doubling_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("missing.bin");
+        let dst = dir.path().join("out.bin");
+        let registry = Arc::new(std::sync::RwLock::new(ProviderRegistry::with_local()));
+        let manager = TaskManager::new(1);
+        let id = manager.transfer(
+            VfsUri::local(&src),
+            VfsUri::local(&dst),
+            registry,
+            ConflictPolicy::Overwrite,
+            false,
+        );
+        manager.wait_idle();
+        assert!(matches!(
+            manager.snapshots()[0].state,
+            TaskState::Failed(_)
+        ));
+
+        fs::write(&src, b"1234567890").unwrap();
+        assert!(manager.retry(id));
+        manager.wait_idle();
+        let snap = &manager.snapshots()[0];
+        assert_eq!(snap.state, TaskState::Done);
+        assert_eq!(snap.total_bytes, 10);
+        assert_eq!(snap.done_bytes, 10);
+        assert_eq!(snap.files_total, 1);
+        assert_eq!(snap.files_done, 1);
+    }
+
+    #[test]
+    fn batch_rename_executes_chains_and_swaps_without_race_or_data_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs::write(&a, b"alpha").unwrap();
+        fs::write(&b, b"beta").unwrap();
+
+        let registry = Arc::new(std::sync::RwLock::new(ProviderRegistry::with_local()));
+        let manager = TaskManager::new(4);
+        manager.batch_rename(
+            vec![
+                (VfsUri::local(&a), VfsUri::local(&b)),
+                (VfsUri::local(&b), VfsUri::local(&a)),
+            ],
+            registry,
+        );
+        manager.wait_idle();
+        assert_eq!(manager.snapshots()[0].state, TaskState::Done);
+        assert_eq!(fs::read(&a).unwrap(), b"beta");
+        assert_eq!(fs::read(&b).unwrap(), b"alpha");
     }
 }

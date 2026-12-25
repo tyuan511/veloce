@@ -13,9 +13,11 @@ async-trait = "0.1"
 bytes = "1"
 futures.workspace = true
 chrono.workspace = true
+dirs.workspace = true
 ignore.workspace = true
 notify.workspace = true
 nucleo-matcher.workspace = true
+regex = "1"
 trash.workspace = true
 opendal = { version = "0.59", default-features = false, features = ["services-s3", "services-webdav", "services-sftp", "services-memory", "http-transport-reqwest", "executors-tokio"] }
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "rt-multi-thread"] }
