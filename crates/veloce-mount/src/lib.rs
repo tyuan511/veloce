@@ -211,15 +211,185 @@ unsafe extern "C" fn cb_read(
     })
 }
 
+unsafe extern "C" fn cb_mknod(
+    path: *const c_char,
+    _mode: libc::mode_t,
+    _rdev: libc::dev_t,
+) -> c_int {
+    guarded(|| {
+        let Some(path) = path_arg(path) else {
+            return -libc::ENOENT;
+        };
+        match state().create(path) {
+            Ok(()) => 0,
+            Err(errno) => -errno,
+        }
+    })
+}
+
+unsafe extern "C" fn cb_create(
+    path: *const c_char,
+    _mode: libc::mode_t,
+    _info: *mut c_void,
+) -> c_int {
+    guarded(|| {
+        let Some(path) = path_arg(path) else {
+            return -libc::ENOENT;
+        };
+        match state().create(path) {
+            Ok(()) => 0,
+            Err(errno) => -errno,
+        }
+    })
+}
+
+unsafe extern "C" fn cb_write(
+    path: *const c_char,
+    buf: *const c_char,
+    size: usize,
+    offset: libc::off_t,
+    _info: *mut c_void,
+) -> c_int {
+    guarded(|| {
+        let Some(path) = path_arg(path) else {
+            return -libc::ENOENT;
+        };
+        if buf.is_null() && size > 0 {
+            return -libc::EFAULT;
+        }
+        let slice = if size == 0 {
+            &[]
+        } else {
+            // SAFETY: libfuse passes a readable buffer of `size` bytes.
+            unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), size) }
+        };
+        match state().write(path, offset.max(0) as u64, slice) {
+            Ok(written) => written as c_int,
+            Err(errno) => -errno,
+        }
+    })
+}
+
+unsafe extern "C" fn cb_truncate(path: *const c_char, size: libc::off_t) -> c_int {
+    guarded(|| {
+        let Some(path) = path_arg(path) else {
+            return -libc::ENOENT;
+        };
+        match state().truncate(path, size.max(0) as u64) {
+            Ok(()) => 0,
+            Err(errno) => -errno,
+        }
+    })
+}
+
+unsafe extern "C" fn cb_flush(path: *const c_char, _info: *mut c_void) -> c_int {
+    guarded(|| {
+        let Some(path) = path_arg(path) else {
+            return -libc::ENOENT;
+        };
+        match state().flush(path) {
+            Ok(()) => 0,
+            Err(errno) => -errno,
+        }
+    })
+}
+
+unsafe extern "C" fn cb_release(path: *const c_char, _info: *mut c_void) -> c_int {
+    guarded(|| {
+        let Some(path) = path_arg(path) else {
+            return -libc::ENOENT;
+        };
+        match state().release(path) {
+            Ok(()) => 0,
+            Err(errno) => -errno,
+        }
+    })
+}
+
+unsafe extern "C" fn cb_mkdir(path: *const c_char, _mode: libc::mode_t) -> c_int {
+    guarded(|| {
+        let Some(path) = path_arg(path) else {
+            return -libc::ENOENT;
+        };
+        match state().mkdir(path) {
+            Ok(()) => 0,
+            Err(errno) => -errno,
+        }
+    })
+}
+
+unsafe extern "C" fn cb_unlink(path: *const c_char) -> c_int {
+    guarded(|| {
+        let Some(path) = path_arg(path) else {
+            return -libc::ENOENT;
+        };
+        match state().unlink(path) {
+            Ok(()) => 0,
+            Err(errno) => -errno,
+        }
+    })
+}
+
+unsafe extern "C" fn cb_rmdir(path: *const c_char) -> c_int {
+    guarded(|| {
+        let Some(path) = path_arg(path) else {
+            return -libc::ENOENT;
+        };
+        match state().rmdir(path) {
+            Ok(()) => 0,
+            Err(errno) => -errno,
+        }
+    })
+}
+
+unsafe extern "C" fn cb_rename(from: *const c_char, to: *const c_char) -> c_int {
+    guarded(|| {
+        let (Some(from), Some(to)) = (path_arg(from), path_arg(to)) else {
+            return -libc::ENOENT;
+        };
+        match state().rename(from, to) {
+            Ok(()) => 0,
+            Err(errno) => -errno,
+        }
+    })
+}
+
+unsafe extern "C" fn cb_chmod(_path: *const c_char, _mode: libc::mode_t) -> c_int {
+    guarded(|| if state().writable { 0 } else { -libc::EROFS })
+}
+
+unsafe extern "C" fn cb_chown(
+    _path: *const c_char,
+    _uid: libc::uid_t,
+    _gid: libc::gid_t,
+) -> c_int {
+    guarded(|| if state().writable { 0 } else { -libc::EROFS })
+}
+
+unsafe extern "C" fn cb_utimens(_path: *const c_char, _tv: *const libc::timespec) -> c_int {
+    guarded(|| if state().writable { 0 } else { -libc::EROFS })
+}
+
 // ---- mounting -----------------------------------------------------------------------
 
-/// Mount `provider`'s tree (rooted at `root`) on `mountpoint`, which is created if
-/// needed. `volume_name` is what Finder shows.
+/// Mount `provider`'s tree (rooted at `root`) on `mountpoint` read-only.
 pub fn mount(
     provider: Arc<dyn VfsProvider>,
     root: VfsUri,
     mountpoint: &Path,
     volume_name: &str,
+) -> Result<Mounted, String> {
+    mount_with_mode(provider, root, mountpoint, volume_name, false)
+}
+
+/// Mount `provider`'s tree (rooted at `root`) on `mountpoint`, optionally
+/// read-write with write-back staging flushed to the remote backend on close.
+pub fn mount_with_mode(
+    provider: Arc<dyn VfsProvider>,
+    root: VfsUri,
+    mountpoint: &Path,
+    volume_name: &str,
+    writable: bool,
 ) -> Result<Mounted, String> {
     let lib = ffi::load()?;
     std::fs::create_dir_all(mountpoint)
@@ -233,12 +403,14 @@ pub fn mount(
         .map_err(|error| format!("{}: {error}", mountpoint.display()))?;
     let point = CString::new(mountpoint.as_os_str().as_encoded_bytes())
         .map_err(|_| "the mount point contains a NUL byte".to_string())?;
-    // `ro`: nothing here can write. `volname` is the name Finder shows;
-    // `noappledouble` stops macOS inventing `._*` metadata files.
     let volume = volume_name.replace([',', '\0'], " ");
-    let options = format!("ro,volname={volume},fsname=veloce:{volume},noappledouble");
+    let options = if writable {
+        format!("volname={volume},fsname=veloce:{volume},noappledouble")
+    } else {
+        format!("ro,volname={volume},fsname=veloce:{volume},noappledouble")
+    };
 
-    let filesystem = Box::new(RemoteFs::new(provider, root, owner));
+    let filesystem = Box::new(RemoteFs::new(provider, root, owner, writable));
     let (ready, started) = mpsc::channel::<Result<usize, String>>();
     std::thread::Builder::new()
         .name("veloce-fuse".into())
@@ -264,28 +436,29 @@ fn run_session(
     options: String,
     ready: mpsc::Sender<Result<usize, String>>,
 ) {
+    let writable = filesystem.writable;
     let private = Box::into_raw(filesystem);
     let operations = ffi::Operations {
         getattr: Some(cb_getattr),
         readlink: None,
         getdir: None,
-        mknod: None,
-        mkdir: None,
-        unlink: None,
-        rmdir: None,
+        mknod: writable.then_some(cb_mknod),
+        mkdir: writable.then_some(cb_mkdir),
+        unlink: writable.then_some(cb_unlink),
+        rmdir: writable.then_some(cb_rmdir),
         symlink: None,
-        rename: None,
+        rename: writable.then_some(cb_rename),
         link: None,
-        chmod: None,
-        chown: None,
-        truncate: None,
+        chmod: writable.then_some(cb_chmod),
+        chown: writable.then_some(cb_chown),
+        truncate: writable.then_some(cb_truncate),
         utime: None,
         open: Some(cb_open),
         read: Some(cb_read),
-        write: None,
+        write: writable.then_some(cb_write),
         statfs: None,
-        flush: None,
-        release: None,
+        flush: writable.then_some(cb_flush),
+        release: writable.then_some(cb_release),
         fsync: None,
         setxattr: None,
         getxattr: None,
@@ -293,6 +466,16 @@ fn run_session(
         removexattr: None,
         opendir: None,
         readdir: Some(cb_readdir),
+        releasedir: None,
+        fsyncdir: None,
+        init: None,
+        destroy: None,
+        access: None,
+        create: writable.then_some(cb_create),
+        ftruncate: None,
+        fgetattr: None,
+        lock: None,
+        utimens: writable.then_some(cb_utimens),
     };
     // SAFETY: plain libfuse calls in the documented order; every pointer passed is
     // alive for the call, and `private` is reclaimed exactly once at the end.

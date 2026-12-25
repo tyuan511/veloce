@@ -42,32 +42,40 @@ pub type Filler = unsafe extern "C" fn(
 
 type Unused = Option<unsafe extern "C" fn()>;
 
-/// `struct fuse_operations` up to and including `readdir`; the size passed to
-/// `fuse_new` tells libfuse the remaining members are absent.
+/// `struct fuse_operations` (libfuse 2.9 ABI) up to `utimens`, enabling both
+/// read-only and read-write mounts.
 #[repr(C)]
 pub struct Operations {
     pub getattr: Option<unsafe extern "C" fn(*const c_char, *mut libc::stat) -> c_int>,
     pub readlink: Unused,
     pub getdir: Unused,
-    pub mknod: Unused,
-    pub mkdir: Unused,
-    pub unlink: Unused,
-    pub rmdir: Unused,
+    pub mknod: Option<unsafe extern "C" fn(*const c_char, libc::mode_t, libc::dev_t) -> c_int>,
+    pub mkdir: Option<unsafe extern "C" fn(*const c_char, libc::mode_t) -> c_int>,
+    pub unlink: Option<unsafe extern "C" fn(*const c_char) -> c_int>,
+    pub rmdir: Option<unsafe extern "C" fn(*const c_char) -> c_int>,
     pub symlink: Unused,
-    pub rename: Unused,
+    pub rename: Option<unsafe extern "C" fn(*const c_char, *const c_char) -> c_int>,
     pub link: Unused,
-    pub chmod: Unused,
-    pub chown: Unused,
-    pub truncate: Unused,
+    pub chmod: Option<unsafe extern "C" fn(*const c_char, libc::mode_t) -> c_int>,
+    pub chown: Option<unsafe extern "C" fn(*const c_char, libc::uid_t, libc::gid_t) -> c_int>,
+    pub truncate: Option<unsafe extern "C" fn(*const c_char, libc::off_t) -> c_int>,
     pub utime: Unused,
     pub open: Option<unsafe extern "C" fn(*const c_char, *mut c_void) -> c_int>,
     pub read: Option<
         unsafe extern "C" fn(*const c_char, *mut c_char, usize, libc::off_t, *mut c_void) -> c_int,
     >,
-    pub write: Unused,
+    pub write: Option<
+        unsafe extern "C" fn(
+            *const c_char,
+            *const c_char,
+            usize,
+            libc::off_t,
+            *mut c_void,
+        ) -> c_int,
+    >,
     pub statfs: Unused,
-    pub flush: Unused,
-    pub release: Unused,
+    pub flush: Option<unsafe extern "C" fn(*const c_char, *mut c_void) -> c_int>,
+    pub release: Option<unsafe extern "C" fn(*const c_char, *mut c_void) -> c_int>,
     pub fsync: Unused,
     pub setxattr: Unused,
     pub getxattr: Unused,
@@ -83,6 +91,16 @@ pub struct Operations {
             *mut c_void,
         ) -> c_int,
     >,
+    pub releasedir: Unused,
+    pub fsyncdir: Unused,
+    pub init: Unused,
+    pub destroy: Unused,
+    pub access: Unused,
+    pub create: Option<unsafe extern "C" fn(*const c_char, libc::mode_t, *mut c_void) -> c_int>,
+    pub ftruncate: Unused,
+    pub fgetattr: Unused,
+    pub lock: Unused,
+    pub utimens: Option<unsafe extern "C" fn(*const c_char, *const libc::timespec) -> c_int>,
 }
 
 /// Function pointers resolved from `libfuse-t.dylib` or `libfuse.2.dylib`.
